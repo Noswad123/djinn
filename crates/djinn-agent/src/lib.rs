@@ -166,6 +166,61 @@ fn execution_http_client() -> Result<reqwest::Client> {
         .build()?)
 }
 
+/// Dedicated capsule transport: exactly one HTTP exchange, bounded request/body,
+/// no ambient proxies, redirects, transport retries, auth discovery or tools.
+/// Returns raw JSON bytes so callers can reject duplicate keys and preserve raw
+/// tool-argument strings. Never returns provider bodies/credentials in errors.
+/// This does not change the ordinary completion/execution client's behavior.
+#[deny(warnings, clippy::all)]
+pub async fn worker_capsule_http_once(
+    endpoint: &str,
+    bearer: &str,
+    body: Vec<u8>,
+    deadline: tokio::time::Instant,
+) -> std::result::Result<Vec<u8>, &'static str> {
+    if body.len() > 2 * 1024 * 1024 {
+        return Err("provider_request_limit");
+    }
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .retry(reqwest::retry::never())
+        .http1_only()
+        .pool_max_idle_per_host(0)
+        .connect_timeout(Duration::from_secs(5))
+        .timeout(Duration::from_secs(60))
+        .build()
+        .map_err(|_| "provider_transport")?;
+    let work = async {
+        let mut response = client
+            .post(endpoint)
+            .bearer_auth(bearer)
+            .header(reqwest::header::CONTENT_TYPE, "application/json")
+            .body(body)
+            .send()
+            .await
+            .map_err(|_| "provider_transport")?;
+        if !response.status().is_success() {
+            return Err("provider_http_status");
+        }
+        const CAP: usize = 8 * 1024 * 1024;
+        if response.content_length().is_some_and(|n| n > CAP as u64) {
+            return Err("provider_response_limit");
+        }
+        let mut bytes = Vec::new();
+        while let Some(chunk) = response.chunk().await.map_err(|_| "provider_transport")? {
+            if chunk.len() > CAP - bytes.len() {
+                return Err("provider_response_limit");
+            }
+            bytes.extend_from_slice(&chunk);
+        }
+        Ok(bytes)
+    };
+    tokio::time::timeout_at(deadline, work)
+        .await
+        .map_err(|_| "deadline")?
+}
+
 async fn execution_http_failure(
     mut response: reqwest::Response,
     deadline: Option<tokio::time::Instant>,

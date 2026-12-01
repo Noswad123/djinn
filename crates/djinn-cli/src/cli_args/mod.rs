@@ -38,6 +38,9 @@ pub(crate) fn print_cli_help() -> std::io::Result<()> {
 
 #[derive(Debug, Subcommand)]
 pub(crate) enum Command {
+    /// Isolated read-only worker capsule with an explicit OpenAI-compatible driver.
+    #[cfg(target_os = "linux")]
+    Worker(crate::worker_capsule::WorkerArgs),
     /// Make one tool-free, schema-validated model call.
     Execute(ExecuteArgs),
     /// List a collection for humans.

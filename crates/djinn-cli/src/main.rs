@@ -16,6 +16,8 @@ mod session;
 mod storage;
 mod ui;
 mod util;
+#[cfg(target_os = "linux")]
+mod worker_capsule;
 
 use auth::openai::run_auth;
 use cli_args::{parse_cli, print_cli_help, Command, TuiView};
@@ -62,6 +64,8 @@ fn main() -> Result<()> {
         return Ok(());
     };
     match command {
+        #[cfg(target_os = "linux")]
+        Command::Worker(args) => std::process::exit(worker_capsule::run(args)),
         Command::Execute(args) => commands::execute::run_execute(args),
         Command::List(args) => run_list(args),
         Command::Show(args) => run_show(args),
