@@ -104,6 +104,14 @@ impl Authority {
         })
     }
     fn load(&self) -> Result<State> {
+        self.load_verified().map_err(|error| match error {
+            // Preserve the pilot read/mutation error boundary. Only the distinct
+            // result-read API distinguishes artifact integrity from authority data.
+            Error::Unknown("artifact_corrupt") => Error::Unknown("authority_corrupt"),
+            other => other,
+        })
+    }
+    fn load_verified(&self) -> Result<State> {
         let bytes = self
             .dir
             .read("authority.json", STORE_LIMIT)
@@ -119,8 +127,10 @@ impl Authority {
         }
         let state: State = serde_json::from_value(v["body"].clone())
             .map_err(|_| Error::Unknown("authority_corrupt"))?;
-        self.validate(&state)
-            .map_err(|_| Error::Unknown("authority_corrupt"))?;
+        self.validate(&state).map_err(|error| match error {
+            Error::Unknown("artifact_corrupt") => error,
+            _ => Error::Unknown("authority_corrupt"),
+        })?;
         Ok(state)
     }
     fn validate(&self, s: &State) -> Result<()> {
@@ -227,7 +237,8 @@ impl Authority {
                 dto::check(o["local_termination"] != "not_observed")?;
             }
             if let Some(seal) = &a.seal {
-                self.verify_seal(a, seal)?;
+                self.verify_seal(a, seal)
+                    .map_err(|_| Error::Unknown("artifact_corrupt"))?;
                 dto::check(o["result_ref"] == dto::seal_ref(seal))?;
             } else {
                 dto::check(o["result_ref"].is_null())?;
@@ -523,6 +534,74 @@ impl Authority {
         dto::response(&value, kind, a.and_then(|a| a.seal.as_ref()).is_some())
             .map_err(|_| Error::Unknown("authority_invariant"))?;
         Ok(value)
+    }
+    /// Internal result-read boundary: selected result bytes only, after complete
+    /// native authority/seal/transcript/envelope verification. No writer lock.
+    pub(super) fn selected_result(
+        &self,
+        selector: &Value,
+    ) -> Result<super::result_read::Selection> {
+        use super::result_read::Selection;
+        let s = self.load_verified().map_err(|error| match error {
+            Error::Unknown("artifact_corrupt") => error,
+            _ => Error::Unknown("authority_unavailable"),
+        })?;
+        if selector["caller"]["authority_id"] != s.binding.authority_id {
+            return Err(Error::Invalid("selector_mismatch"));
+        }
+        let selected = s
+            .attempts
+            .iter()
+            .find(|a| a.observation["caller"] == selector["caller"]);
+        let Some(a) = selected else {
+            // A caller cannot redirect a known reservation/result to a foreign
+            // attempt, even when its bytes happen to match.
+            if s.attempts.iter().any(|a| {
+                a.observation["reservation_ref"] == selector["reservation_ref"]
+                    || a.seal.as_ref().is_some_and(|seal| {
+                        dto::seal_ref(seal) == selector["seal_ref"]
+                            || seal["result"]["id"] == selector["artifact_ref"]["id"]
+                    })
+            }) {
+                return Err(Error::Invalid("selector_mismatch"));
+            }
+            return Ok(Selection::NotFound);
+        };
+        if a.observation["reservation_ref"] != selector["reservation_ref"] {
+            return Err(Error::Invalid("selector_mismatch"));
+        }
+        let Some(seal) = &a.seal else {
+            // Unknown placeholders are valid while this reservation is unsealed,
+            // but another attempt's established seal/result is a known mismatch.
+            if s.attempts.iter().any(|other| {
+                other.observation["caller"] != selector["caller"]
+                    && other.seal.as_ref().is_some_and(|seal| {
+                        dto::seal_ref(seal) == selector["seal_ref"]
+                            || seal["result"]["id"] == selector["artifact_ref"]["id"]
+                    })
+            }) {
+                return Err(Error::Invalid("selector_mismatch"));
+            }
+            return Ok(Selection::NotAvailable);
+        };
+        if dto::seal_ref(seal) != selector["seal_ref"]
+            || seal["result"]["id"] != selector["artifact_ref"]["id"]
+            || seal["result"]["sha256"] != selector["artifact_ref"]["sha256"]
+            || seal["local_termination"] != "observed"
+            || a.observation["local_termination"] != "observed"
+        {
+            return Err(Error::Invalid("selector_mismatch"));
+        }
+        // Re-read with the same anchored ownership helper; check again rather
+        // than releasing bytes changed after the full verification above.
+        let bytes = self
+            .read_artifact(a, dto::text(&seal["result"]["id"])?, 1 << 20)
+            .map_err(|_| Error::Unknown("artifact_corrupt"))?;
+        if seal["result"]["bytes"] != bytes.len() || seal["result"]["sha256"] != codec::sha(&bytes)
+        {
+            return Err(Error::Unknown("artifact_corrupt"));
+        }
+        Ok(Selection::Available(bytes))
     }
     /// Internal, read-only preflight snapshot. It cannot claim or authorize effects.
     pub fn unstarted(&self, caller: &Value, admission_ref: &Value) -> Result<Option<Attempt>> {

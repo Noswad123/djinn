@@ -8,6 +8,7 @@ mod consent;
 mod dto;
 mod fs;
 mod provider;
+mod result_read;
 mod runtime;
 mod supervisor;
 mod tools;

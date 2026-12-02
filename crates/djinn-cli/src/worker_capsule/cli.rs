@@ -5,7 +5,7 @@ use super::{
     dto,
     fs::{self, Dir},
     provider::Provider,
-    supervisor, Error, Result,
+    result_read, supervisor, Error, Result,
 };
 use clap::{Args, Subcommand};
 use serde_json::{json, Value};
@@ -33,6 +33,8 @@ pub(crate) enum WorkerCommand {
     Cancel(Mutation),
     /// Verify sealed artifact metadata; never emit private transcript bodies.
     Result(Query),
+    /// Opt-in exact sealed result chunks only; no transcript or private metadata.
+    ResultRead(ResultRead),
     #[command(name = "__capsule-child", hide = true)]
     CapsuleChild,
 }
@@ -58,6 +60,16 @@ pub(crate) struct Query {
     /// Absolute bounded JSON selector file; no new operation/request key.
     #[arg(long)]
     request: PathBuf,
+}
+#[derive(Debug, Args)]
+pub(crate) struct ResultRead {
+    #[arg(long)]
+    store: PathBuf,
+    #[arg(long)]
+    request: PathBuf,
+    /// Explicit cooperative invocation, not same-UID authentication or a JSON grant.
+    #[arg(long)]
+    trust_local_controller: bool,
 }
 pub(crate) fn run(args: WorkerArgs) -> i32 {
     if matches!(args.command, WorkerCommand::CapsuleChild) {
@@ -136,6 +148,9 @@ fn dispatch(args: WorkerArgs) -> (Value, i32) {
         WorkerCommand::Lookup(a) => query(a, "lookup"),
         WorkerCommand::Inspect(a) => query(a, "inspect"),
         WorkerCommand::Result(a) => query(a, "result"),
+        WorkerCommand::ResultRead(a) => {
+            return result_read::run(&a.store, &a.request, a.trust_local_controller);
+        }
         WorkerCommand::CapsuleChild => unreachable!("handled before JSON dispatch"),
     };
     match result {

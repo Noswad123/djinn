@@ -233,6 +233,82 @@ fn worker_cli_strict_invalid_and_unauthorized_have_no_authority_effects() {
 }
 
 #[test]
+fn result_read_cli_opt_in_closed_errors_unavailable_and_legacy_capabilities() {
+    let f = Fixture::new();
+    // No flag: no request or store is opened, even though neither exists.
+    let mut cmd = f.command("result-read", None, None, None);
+    cmd.arg("--store")
+        .arg(f.0.join("absent-authority"))
+        .arg("--request")
+        .arg(f.0.join("absent-request"));
+    assert_eq!(
+        f.wait(cmd.spawn().unwrap()),
+        (
+            1,
+            json!({"contract":"djinn.worker-result-read.v1","outcome":"invalid_request","reason":"unauthorized"})
+        )
+    );
+    assert_eq!(fs::read_dir(&f.0).unwrap().count(), 0);
+    let (code, reserved) = f.run("reserve", Some(&reserve()), Some(&consent()));
+    assert_eq!(code, 0);
+    let mut q = selector(&reserved);
+    q["contract"] = "djinn.worker-result-read.v1".into();
+    q["seal_ref"] = json!({"id":"pending","sha256":"0".repeat(64)});
+    q["artifact_ref"] = json!({"id":"pending","sha256":"0".repeat(64)});
+    q["offset"] = 0.into();
+    q["max_bytes"] = 16384.into();
+    let before = stamp(&f.0.join("authority"));
+    let mut cmd = f.command("result-read", Some(&q), None, None);
+    cmd.arg("--trust-local-controller");
+    let (code, v) = f.wait(cmd.spawn().unwrap());
+    assert_eq!(code, 2);
+    assert_eq!(
+        v,
+        json!({"contract":"djinn.worker-result-read.v1","selector":q,"outcome":"not_available","total_bytes":null,"bytes":null,"next_offset":null,"complete":null})
+    );
+    assert_eq!(stamp(&f.0.join("authority")), before);
+    let mut cmd = f.command("result-read", Some(&q), None, None);
+    cmd.arg("--trust-local-controller");
+    let raw =
+        serde_json::to_string(&q)
+            .unwrap()
+            .replacen("\"offset\":0", "\"offset\":0,\"offset\":0", 1);
+    fs::write(f.0.join("request.json"), raw).unwrap();
+    assert_eq!(
+        f.wait(cmd.spawn().unwrap()),
+        (
+            1,
+            json!({"contract":"djinn.worker-result-read.v1","outcome":"invalid_request","reason":"schema_invalid"})
+        )
+    );
+    let mut cmd = f.command("result-read", Some(&q), None, None);
+    cmd.arg("--trust-local-controller");
+    fs::write(f.0.join("authority/authority.json"), b"corrupt").unwrap();
+    assert_eq!(
+        f.wait(cmd.spawn().unwrap()),
+        (
+            2,
+            json!({"contract":"djinn.worker-result-read.v1","outcome":"unknown","reason":"authority_unavailable"})
+        )
+    );
+    let (_, caps) = f.run("capabilities", None, None);
+    assert_eq!(
+        caps["commands"],
+        json!([
+            "capabilities",
+            "reserve",
+            "admit",
+            "lookup",
+            "inspect",
+            "cancel",
+            "result"
+        ])
+    );
+    assert_eq!(caps["schema"], "djinn.worker-capabilities.v1");
+    assert_eq!(caps["native_qualification"], "unestablished");
+}
+
+#[test]
 fn worker_cli_admit_rejects_production_driver_without_source_or_provider_effects() {
     let f = Fixture::new();
     let (_, reserved) = f.run("reserve", Some(&reserve()), Some(&consent()));
@@ -485,6 +561,28 @@ fn production_cli_owned_loop_reads_selected_file_seals_and_replays_without_resta
     let before = stamp(&f.0.join("authority"));
     f.run("inspect", Some(&q), None);
     f.run("result", Some(&q), None);
+    let mut chunk_selector = q.clone();
+    chunk_selector["contract"] = "djinn.worker-result-read.v1".into();
+    chunk_selector["seal_ref"] = result.1["seal_ref"].clone();
+    chunk_selector["artifact_ref"] = json!({"id":result.1["seal"]["result"]["id"],"sha256":result.1["seal"]["result"]["sha256"]});
+    chunk_selector["offset"] = 0.into();
+    chunk_selector["max_bytes"] = 16384.into();
+    let mut cmd = f.command("result-read", Some(&chunk_selector), None, None);
+    cmd.arg("--trust-local-controller");
+    let (code, chunk) = f.wait(cmd.spawn().unwrap());
+    assert_eq!(code, 0);
+    assert_eq!(
+        chunk["bytes"],
+        json!(b"Controlled cited finding: README.md.".to_vec())
+    );
+    assert_eq!(chunk["complete"], true);
+    assert_eq!(chunk.as_object().unwrap().len(), 7);
+    assert_eq!(f.run("result", Some(&q), None), result);
+    assert_eq!(
+        server.count(),
+        2,
+        "result-read must never call the producer"
+    );
     assert_eq!(before, stamp(&f.0.join("authority")));
     no_secret_artifacts(&f);
 }

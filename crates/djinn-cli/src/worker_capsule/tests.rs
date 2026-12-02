@@ -25,7 +25,7 @@ fn positive(name: &str) -> Value {
     codec::parse(row["input_utf8"].as_str().unwrap().as_bytes()).unwrap()
 }
 #[derive(Clone)]
-struct Granted(Value);
+pub(super) struct Granted(pub(super) Value);
 impl Consent for Granted {
     fn caller(&self, caller: &Value, _: u64) -> Result<Binding> {
         if *caller != self.0 {
@@ -84,7 +84,7 @@ impl Fixture {
         r["payload"]["policy"]["read_roots"] = json!([self.root.to_str().unwrap()]);
         r
     }
-    fn admit(&self) -> (Value, Value) {
+    pub(super) fn admit(&self) -> (Value, Value) {
         let r = self.admission();
         let receipt =
             Authority::mutate(&self.store, &r, &Granted(r["caller"].clone()), true).unwrap();
@@ -781,7 +781,7 @@ fn io_output_round_deadline_limits_and_no_config_widening() {
 }
 
 type FileSnapshot = (PathBuf, Vec<u8>, u64, i64, i64, i64, i64);
-fn snapshot(path: &std::path::Path) -> Vec<FileSnapshot> {
+pub(super) fn snapshot(path: &std::path::Path) -> Vec<FileSnapshot> {
     let mut out = Vec::new();
     for entry in hostfs::read_dir(path).unwrap() {
         let p = entry.unwrap().path();

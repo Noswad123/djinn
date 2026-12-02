@@ -62,6 +62,65 @@ qualification, live status, remote quiescence and semantic acceptance unestablis
 Capabilities and all read commands do no provider/config/auth initialization or
 application writes/repair; result emits verified seal metadata, not private bodies.
 
+### Opt-in sealed result chunks (ARC-0021 prerequisite)
+
+```text
+djinn worker result-read --store ABS --request ABS --trust-local-controller
+```
+
+This distinct extension uses `djinn.worker-result-read.v1`. Existing pilot `result`
+metadata and `djinn.worker-capabilities.v1` fields/command list are **unchanged**;
+this prerequisite does not advertise controller support or native qualification.
+The explicit flag is checked before request/authority/artifact opens. Without it,
+return `invalid_request/unauthorized` with no body. It expresses a cooperating local
+controller invocation, **not same-UID authentication**, a worker JSON grant or an
+authorization to start/retry work. Ordinary CLI argument-parser errors stay ordinary
+CLI errors. No consent/provider/configuration documents are opened by this command.
+
+Closed selector (every field required):
+`{contract,caller,reservation_ref,seal_ref,artifact_ref,offset,max_bytes}`.
+Caller and Refs retain pilot shapes. `seal_ref` is the original structured seal Ref;
+`artifact_ref` is exactly the selected seal's result `{id,sha256}` (raw byte digest),
+never a path, transcript Ref or arbitrary artifact selector. Offset is a safe uint
+in 0..1048576, max_bytes in 1..16384; duplicate/extra fields, unsafe scalar spellings
+and unknown versions reject. Input is at most 1 MiB via the existing no-follow
+single-link regular-file request reader.
+
+Closed response: `{contract,selector,outcome,total_bytes,bytes,next_offset,complete}`.
+Outcomes are `available`, `not_available`, `not_found`. All four data fields are null
+unless available. Available bytes are a uint8 octet array, not UTF-8 or private
+artifact envelopes. Return at most max_bytes, next_offset=offset+length, complete iff
+next_offset=total_bytes; an empty chunk is allowed only at EOF (including empty
+results). Offset beyond a known result's size rejects as selector_mismatch. Check
+the complete canonical encoded response **including selector and trailing newline**
+against 128 KiB; exhaustion returns read_limit, never truncation. Controller consumers
+must reassemble/check the full raw result count and SHA256 themselves.
+
+Before exposing bytes, reuse the native authority's full integrity validation:
+Caller/reservation, admission B/P/context/inputs/native identities, exact full seal
+Ref, observed local termination, raw result count/digest and private artifact
+execution/Owner binding. Existing transcript integrity/event-range validation still
+runs internally; **no transcript, Owner/hash, private control document or other
+metadata is exported**. Same-content foreign IDs/envelopes are not ownership.
+
+Closed error: `{contract,outcome,reason}`, outcome `invalid_request` or `unknown`;
+reason is only `schema_invalid`, `unauthorized`, `selector_mismatch`,
+`authority_unavailable`, `artifact_corrupt`, `read_limit`, `read_deadline`.
+Missing/corrupt/unreadable authority is unknown, not fabricated absence. not_found
+requires a valid authority proving an absent Caller/target; a known foreign binding
+refuses. not_available means the exact selected reservation has no sealed result.
+Exit 0 means available, 1 invalid/unauthorized/mismatched request, 2 unknown or
+not_found/not_available. Errors never include partial result bodies or raw I/O errors.
+
+Reads do not create stores/locks, mutate/repair authority, adopt orphans, start/claim
+execution, resolve user state or initialize providers. Three-second cooperative
+deadline checks surround request processing/integrity verification/encoding, and
+existing bounded readers perform their own checks. They do **not** promise hard
+preemption of arbitrary kernel/storage I/O or an atomic adversarial-host snapshot.
+Focused tests under `result_read/tests.rs` use owned synthetic stores/results only;
+CLI coverage also reuses the existing controlled loopback producer, never a real
+provider. Full controller/native-import facade/receiver integration remains gated.
+
 ## Explicit local operator documents
 
 Consent is closed/versioned local CLI data, not a new shared-wire message:
