@@ -189,6 +189,30 @@ describe("EventV2", () => {
     }),
   )
 
+  it.effect("atomic publication retains ordinary durable listener defect isolation", () =>
+    Effect.gen(function* () {
+      const events = yield* EventV2.Service
+      const received: string[] = []
+      yield* events.listen(() => Effect.die("isolated atomic observer"))
+      yield* events.listen((event) =>
+        Effect.sync(() => {
+          received.push(event.type)
+        }),
+      )
+      const aggregateID = EventV2.ID.create()
+      const result = yield* events.withAtomicPublish(
+        aggregateID,
+        Effect.gen(function* () {
+          const event = yield* events.publish(SyncMessage, { id: aggregateID, text: "atomic" })
+          expect(received).toEqual([])
+          return event
+        }),
+      )
+      expect(received).toEqual([SyncMessage.type])
+      expect(result.durable?.seq).toBe(0)
+    }),
+  )
+
   it.effect("rolls back the durable event and projector when the local commit fails", () =>
     Effect.gen(function* () {
       const events = yield* EventV2.Service

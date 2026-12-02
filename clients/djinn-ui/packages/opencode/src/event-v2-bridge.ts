@@ -7,7 +7,7 @@ import { EventV2 } from "@opencode-ai/core/event"
 import { Location } from "@opencode-ai/core/location"
 import { Project } from "@opencode-ai/core/project"
 import { AbsolutePath } from "@opencode-ai/core/schema"
-import { Context, Effect, Layer } from "effect"
+import { Context, Effect, Layer, Schema } from "effect"
 
 export class Service extends Context.Service<Service, EventV2.Interface>()("@opencode/EventV2Bridge") {}
 
@@ -35,17 +35,21 @@ const layer = Layer.effect(
     const unsubscribe = yield* events.listen((event) =>
       Effect.gen(function* () {
         const ctx = yield* InstanceRef
-        const workspaceID = (yield* WorkspaceRef) ?? event.location?.workspaceID
+        // Flush may run outside a publish call's locally provided instance/workspace.
+        // Never re-label an original route with the flush caller's placement.
+        const routed = Schema.is(Location.Info)(event.location) ? event.location : undefined
+        const workspaceID = event.location ? event.location.workspaceID : yield* WorkspaceRef
+        const projectID = routed?.project.id ?? (event.location ? undefined : ctx?.project.id)
         GlobalBus.emit("event", {
           directory: event.location?.directory ?? ctx?.directory,
-          project: ctx?.project.id,
+          project: projectID,
           workspace: workspaceID,
           payload: { id: event.id, type: event.type, properties: event.data },
         })
         if (event.durable === undefined) return
         GlobalBus.emit("event", {
           directory: event.location?.directory ?? ctx?.directory,
-          project: ctx?.project.id,
+          project: projectID,
           workspace: workspaceID,
           payload: {
             type: "sync",
@@ -62,7 +66,9 @@ const layer = Layer.effect(
     )
     yield* Effect.addFinalizer(() => unsubscribe)
 
-    return Service.of({ ...events, publish })
+    // Keep the boundary on the underlying core service. Routed publish calls retain
+    // their original location; the bridge's listener runs only during post-COMMIT flush.
+    return Service.of({ ...events, withAtomicPublish: events.withAtomicPublish, publish })
   }),
 )
 

@@ -1,6 +1,7 @@
 export * as EventV2 from "./event"
 
-import { Cause, Context, Effect, Layer, Option, PubSub, Queue, Schema, Stream } from "effect"
+import { Cause, Context, Effect, Exit, Layer, Option, PubSub, Queue, Schema, Stream } from "effect"
+import type { SqlError } from "effect/unstable/sql/SqlError"
 import { Event } from "@opencode-ai/schema/event"
 import type { Data, Definition, Payload } from "@opencode-ai/schema/event"
 import { and, asc, eq, gt, inArray } from "drizzle-orm"
@@ -115,6 +116,33 @@ export class SubscriberOverflowError extends Schema.TaggedErrorClass<SubscriberO
 export const define = Event.define
 export const versionedType = Event.versionedType
 
+/** Failure classification is deliberately conservative: a failed transaction is not proof of rollback. */
+export class AtomicPublishError<E = never> extends Error {
+  readonly _tag = "EventV2.AtomicPublishError"
+  constructor(
+    readonly outcome: "rejected" | "unknown" | "committed",
+    readonly reason: "ambient_transaction" | "nested_boundary" | "transaction_failed" | "notification_failed",
+    override readonly cause?: Cause.Cause<E | SqlError>,
+  ) {
+    super(`Atomic publication ${outcome}: ${reason}`)
+  }
+}
+
+type AtomicPublication = {
+  readonly database: Database.Interface["db"]["$client"]
+  readonly aggregateID: string
+  readonly events: Payload[]
+  connection?: Effect.Success<Database.Interface["db"]["$client"]["reserve"]>
+  active: boolean
+  publishing: boolean
+  poisoned: boolean
+  count: number
+}
+
+const atomicPublication = Context.Reference<AtomicPublication | undefined>("@opencode/Event/AtomicPublication", {
+  defaultValue: () => undefined,
+})
+
 export interface PublishOptions {
   readonly id?: ID
   readonly metadata?: Record<string, unknown>
@@ -124,6 +152,11 @@ export interface PublishOptions {
 }
 
 export interface Interface {
+  /** Trusted sequential body only; no forks, caller rollback scopes, or caught arbitrary SQL failures. */
+  readonly withAtomicPublish: <A, E, R>(
+    aggregateID: string,
+    body: Effect.Effect<A, E, R>,
+  ) => Effect.Effect<A, AtomicPublishError<E>, R>
   readonly publish: <D extends Definition>(
     definition: D,
     data: Data<D>,
@@ -180,6 +213,74 @@ export const layerWith = (options?: LayerOptions) =>
       // TODO: Bind durable projectors to exact type+version before supporting incompatible historical payloads.
       const listeners = new Array<Subscriber>()
       const { db } = yield* Database.Service
+
+      const outsideAtomic = (operation: string) =>
+        Effect.gen(function* () {
+          const atomic = yield* atomicPublication
+          if (!atomic) return
+          atomic.poisoned = true
+          return yield* Effect.die(
+            new InvalidDurableEventError({ type: operation, message: "Operation forbidden in atomic publication" }),
+          )
+        })
+
+      const withAtomicPublish: Interface["withAtomicPublish"] = <A, E, R>(
+        aggregateID: string,
+        body: Effect.Effect<A, E, R>,
+      ) =>
+        Effect.uninterruptibleMask((restore) =>
+          Effect.gen(function* () {
+            const enclosing = yield* atomicPublication
+            if (enclosing) {
+              enclosing.poisoned = true
+              return yield* Effect.fail(new AtomicPublishError("rejected", "nested_boundary"))
+            }
+            if (Option.isSome(yield* Effect.serviceOption(db.$client.transactionService)))
+              return yield* Effect.fail(new AtomicPublishError("rejected", "ambient_transaction"))
+
+            const atomic: AtomicPublication = {
+              database: db.$client,
+              aggregateID,
+              events: [],
+              active: true,
+              publishing: false,
+              poisoned: false,
+              count: 0,
+            }
+            // The adapter masks COMMIT/cleanup. Restore only the body, not the commit-to-flush handoff.
+            const exit = yield* db
+              .transaction(
+                () =>
+                  Effect.gen(function* () {
+                    const transaction = yield* Effect.serviceOption(db.$client.transactionService)
+                    if (Option.isNone(transaction) || transaction.value[1] !== 0)
+                      return yield* Effect.die("Atomic publication requires outer transaction depth zero")
+                    atomic.connection = transaction.value[0]
+                    const value = yield* restore(body)
+                    if (atomic.poisoned) return yield* Effect.die("Atomic publication poisoned")
+                    return value
+                  }),
+                { behavior: "immediate" },
+              )
+              .pipe(Effect.provideService(atomicPublication, atomic), Effect.exit)
+            atomic.active = false
+            if (Exit.isFailure(exit)) {
+              atomic.events.length = 0
+              return yield* Effect.fail(new AtomicPublishError<E>("unknown", "transaction_failed", exit.cause))
+            }
+            // No SQL transaction or atomic buffer context survives here. Listener reentry is fresh work.
+            const flushed = yield* restore(
+              Effect.forEach(
+                atomic.events,
+                (event) => wakeDurable(event.durable!.aggregateID).pipe(Effect.andThen(notify(event, true))),
+                { discard: true },
+              ),
+            ).pipe(Effect.exit)
+            if (Exit.isFailure(flushed))
+              return yield* Effect.fail(new AtomicPublishError<E>("committed", "notification_failed", flushed.cause))
+            return exit.value
+          }),
+        )
 
       const getOrCreate = (definition: Definition) =>
         Effect.gen(function* () {
@@ -351,13 +452,7 @@ export const layerWith = (options?: LayerOptions) =>
                       { behavior: "immediate" },
                     )
                     .pipe(Effect.orDie)
-                  if (committed) {
-                    yield* Effect.forEach(
-                      pubsub.durable.get(committed.aggregateID) ?? [],
-                      (wake) => PubSub.publish(wake, undefined),
-                      { discard: true },
-                    )
-                  }
+                  if (committed && !(yield* atomicPublication)) yield* wakeDurable(committed.aggregateID)
                   return committed
                 }),
               )
@@ -386,7 +481,9 @@ export const layerWith = (options?: LayerOptions) =>
                   version: definition.durable.version,
                 },
               }
-              yield* notify(event as Payload, true)
+              const atomic = yield* atomicPublication
+              if (atomic) atomic.events.push(event as Payload)
+              else yield* notify(event as Payload, true)
               return event
             }
           }
@@ -403,6 +500,12 @@ export const layerWith = (options?: LayerOptions) =>
           ),
         )
 
+      function wakeDurable(aggregateID: string) {
+        return Effect.forEach(pubsub.durable.get(aggregateID) ?? [], (wake) => PubSub.publish(wake, undefined), {
+          discard: true,
+        })
+      }
+
       function notify(event: Payload, isolateListeners: boolean) {
         return Effect.gen(function* () {
           yield* Effect.forEach(
@@ -417,25 +520,67 @@ export const layerWith = (options?: LayerOptions) =>
       }
 
       function publish<D extends Definition>(definition: D, data: Data<D>, options?: PublishOptions) {
-        return Effect.gen(function* () {
-          const serviceLocation = Option.getOrUndefined(yield* Effect.serviceOption(Location.Service))
-          const location =
-            options?.location ??
-            (serviceLocation
-              ? { directory: serviceLocation.directory, workspaceID: serviceLocation.workspaceID }
-              : undefined)
-          return yield* publishEvent(
-            definition,
-            {
-              id: options?.id ?? ID.create(),
-              ...(options?.metadata ? { metadata: options.metadata } : {}),
-              type: definition.type,
-              ...(location ? { location } : {}),
-              data,
-            } as Payload<D>,
-            options?.commit,
-          )
-        })
+        return Effect.uninterruptibleMask((restore) =>
+          Effect.gen(function* () {
+            const atomic = yield* atomicPublication
+            let entered = false
+            return yield* restore(
+              Effect.gen(function* () {
+                if (atomic) {
+                  // Check BEFORE commitDurableEvent opens its publisher savepoint. Caught enclosing
+                  // savepoint/reentrant failures must poison the outer boundary, not leave stale notices.
+                  const transaction = yield* Effect.serviceOption(db.$client.transactionService)
+                  if (
+                    !atomic.active ||
+                    atomic.poisoned ||
+                    atomic.database !== db.$client ||
+                    Option.isNone(transaction) ||
+                    transaction.value[0] !== atomic.connection ||
+                    transaction.value[1] !== 0 ||
+                    atomic.publishing ||
+                    !definition.durable ||
+                    data[definition.durable.aggregate as keyof Data<D>] !== atomic.aggregateID ||
+                    atomic.count >= 3
+                  )
+                    return yield* Effect.die(
+                      new InvalidDurableEventError({
+                        type: definition.type,
+                        message: "Unsupported atomic publication entry, aggregate or count",
+                      }),
+                    )
+                  atomic.publishing = true
+                  atomic.count++
+                  entered = true
+                }
+                const serviceLocation = Option.getOrUndefined(yield* Effect.serviceOption(Location.Service))
+                const location =
+                  options?.location ??
+                  (serviceLocation
+                    ? { directory: serviceLocation.directory, workspaceID: serviceLocation.workspaceID }
+                    : undefined)
+                return yield* publishEvent(
+                  definition,
+                  {
+                    id: options?.id ?? ID.create(),
+                    ...(options?.metadata ? { metadata: options.metadata } : {}),
+                    type: definition.type,
+                    ...(location ? { location } : {}),
+                    data,
+                  } as Payload<D>,
+                  options?.commit,
+                )
+              }),
+            ).pipe(
+              Effect.onExit((exit) =>
+                Effect.sync(() => {
+                  if (!atomic) return
+                  if (Exit.isFailure(exit)) atomic.poisoned = true
+                  if (entered) atomic.publishing = false
+                }),
+              ),
+            )
+          }),
+        )
       }
 
       function replay(
@@ -443,6 +588,7 @@ export const layerWith = (options?: LayerOptions) =>
         options?: { readonly publish?: boolean; readonly ownerID?: string; readonly strictOwner?: boolean },
       ) {
         return Effect.gen(function* () {
+          yield* outsideAtomic("replay")
           const definition = Durable.get(event.type)
           if (!definition?.durable) {
             yield* Effect.die(
@@ -482,6 +628,7 @@ export const layerWith = (options?: LayerOptions) =>
         options?: { readonly publish?: boolean; readonly ownerID?: string; readonly strictOwner?: boolean },
       ) {
         return Effect.gen(function* () {
+          yield* outsideAtomic("replayAll")
           const source = events[0]?.aggregateID
           if (!source) return undefined
           if (events.some((event) => event.aggregateID !== source)) {
@@ -512,23 +659,31 @@ export const layerWith = (options?: LayerOptions) =>
       }
 
       function remove(aggregateID: string) {
-        return db
-          .transaction(() =>
-            Effect.gen(function* () {
-              yield* db.delete(EventSequenceTable).where(eq(EventSequenceTable.aggregate_id, aggregateID)).run()
-              yield* db.delete(EventTable).where(eq(EventTable.aggregate_id, aggregateID)).run()
-            }),
-          )
-          .pipe(Effect.orDie)
+        return outsideAtomic("remove").pipe(
+          Effect.andThen(
+            db
+              .transaction(() =>
+                Effect.gen(function* () {
+                  yield* db.delete(EventSequenceTable).where(eq(EventSequenceTable.aggregate_id, aggregateID)).run()
+                  yield* db.delete(EventTable).where(eq(EventTable.aggregate_id, aggregateID)).run()
+                }),
+              )
+              .pipe(Effect.orDie),
+          ),
+        )
       }
 
       function claim(aggregateID: string, ownerID: string) {
-        return db
-          .update(EventSequenceTable)
-          .set({ owner_id: ownerID })
-          .where(eq(EventSequenceTable.aggregate_id, aggregateID))
-          .run()
-          .pipe(Effect.orDie)
+        return outsideAtomic("claim").pipe(
+          Effect.andThen(
+            db
+              .update(EventSequenceTable)
+              .set({ owner_id: ownerID })
+              .where(eq(EventSequenceTable.aggregate_id, aggregateID))
+              .run()
+              .pipe(Effect.orDie),
+          ),
+        )
       }
 
       const subscribe = <D extends Definition>(definition: D): Stream.Stream<Payload<D>> =>
@@ -620,6 +775,7 @@ export const layerWith = (options?: LayerOptions) =>
         })
 
       return Service.of({
+        withAtomicPublish,
         publish,
         subscribe,
         all: streamAll,
