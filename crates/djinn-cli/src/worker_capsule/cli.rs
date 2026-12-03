@@ -1,5 +1,5 @@
 use super::{
-    authority::Authority,
+    authority::{Authority, ReadSelection},
     codec,
     consent::FileConsent,
     dto,
@@ -60,6 +60,8 @@ pub(crate) struct Query {
     /// Absolute bounded JSON selector file; no new operation/request key.
     #[arg(long)]
     request: PathBuf,
+    #[command(flatten)]
+    expected: ExpectedBinding,
 }
 #[derive(Debug, Args)]
 pub(crate) struct ResultRead {
@@ -70,6 +72,62 @@ pub(crate) struct ResultRead {
     /// Explicit cooperative invocation, not same-UID authentication or a JSON grant.
     #[arg(long)]
     trust_local_controller: bool,
+    #[command(flatten)]
+    expected: ExpectedBinding,
+}
+#[derive(Debug, Args)]
+pub(crate) struct ExpectedBinding {
+    #[arg(long, requires_all = ["expected_workspace_id", "expected_epoch", "expected_store_device", "expected_store_inode"])]
+    expected_authority_id: Option<String>,
+    #[arg(long, requires = "expected_authority_id")]
+    expected_workspace_id: Option<String>,
+    #[arg(long, requires = "expected_authority_id")]
+    expected_epoch: Option<String>,
+    #[arg(long, requires = "expected_authority_id")]
+    expected_store_device: Option<String>,
+    #[arg(long, requires = "expected_authority_id")]
+    expected_store_inode: Option<String>,
+}
+impl ExpectedBinding {
+    fn selection(&self) -> Result<Option<ReadSelection>> {
+        let values = [
+            &self.expected_authority_id,
+            &self.expected_workspace_id,
+            &self.expected_epoch,
+            &self.expected_store_device,
+            &self.expected_store_inode,
+        ];
+        if values.iter().all(|v| v.is_none()) {
+            return Ok(None);
+        }
+        let [Some(authority), Some(workspace), Some(epoch), Some(device), Some(inode)] = values
+        else {
+            return Err(Error::Invalid("schema_invalid"));
+        };
+        for id in [authority, workspace, epoch] {
+            dto::id(&json!(id))?;
+        }
+        let decimal = |s: &str| -> Result<u64> {
+            let n = s
+                .parse::<u64>()
+                .map_err(|_| Error::Invalid("schema_invalid"))?;
+            if n.to_string() != s {
+                return Err(Error::Invalid("schema_invalid"));
+            }
+            Ok(n)
+        };
+        Ok(Some(ReadSelection {
+            binding: super::consent::Binding {
+                authority_id: authority.clone(),
+                workspace_id: workspace.clone(),
+                epoch: epoch.clone(),
+            },
+            root_identity: fs::Identity {
+                dev: decimal(device)?,
+                ino: decimal(inode)?,
+            },
+        }))
+    }
 }
 pub(crate) fn run(args: WorkerArgs) -> i32 {
     if matches!(args.command, WorkerCommand::CapsuleChild) {
@@ -149,7 +207,21 @@ fn dispatch(args: WorkerArgs) -> (Value, i32) {
         WorkerCommand::Inspect(a) => query(a, "inspect"),
         WorkerCommand::Result(a) => query(a, "result"),
         WorkerCommand::ResultRead(a) => {
-            return result_read::run(&a.store, &a.request, a.trust_local_controller);
+            if !a.trust_local_controller {
+                return result_read::run(&a.store, &a.request, false);
+            }
+            match a.expected.selection() {
+                Ok(Some(expected)) => {
+                    return result_read::run_selected(&a.store, &a.request, true, Some(&expected))
+                }
+                Ok(None) => return result_read::run(&a.store, &a.request, true),
+                Err(_) => {
+                    return (
+                        json!({"contract":result_read::CONTRACT,"outcome":"invalid_request","reason":"schema_invalid"}),
+                        1,
+                    )
+                }
+            }
         }
         WorkerCommand::CapsuleChild => unreachable!("handled before JSON dispatch"),
     };
@@ -203,7 +275,12 @@ fn mutation(a: Mutation, op: &str) -> Result<Value> {
     Ok(receipt)
 }
 fn query(a: Query, kind: &str) -> Result<Value> {
+    let expected = a.expected.selection()?;
     let selector = codec::parse(&read_document(&a.request, false)?)?;
     dto::selector(&selector, kind == "lookup")?;
-    Authority::read_only(&a.store)?.query(&selector, kind)
+    let authority = Authority::read_only(&a.store)?;
+    match expected.as_ref() {
+        Some(expected) => authority.query_selected(&selector, kind, Some(expected)),
+        None => authority.query(&selector, kind),
+    }
 }

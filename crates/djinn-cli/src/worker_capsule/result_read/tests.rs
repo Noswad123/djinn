@@ -65,6 +65,75 @@ fn artifact_path(f: &Fixture, reference: &Value) -> std::path::PathBuf {
 }
 
 #[test]
+fn selected_result_read_binding_precedes_native_artifacts_and_preserves_no_effects() {
+    use std::os::unix::fs::MetadataExt;
+    let (f, q, request) = sealed(b"selected native-owned result");
+    let m = fs::metadata(&f.store).unwrap();
+    let expected = ReadSelection {
+        binding: super::super::consent::Binding {
+            authority_id: request["caller"]["authority_id"].as_str().unwrap().into(),
+            workspace_id: "synthetic-workspace".into(),
+            epoch: "synthetic-epoch".into(),
+        },
+        root_identity: super::super::fs::Identity {
+            dev: m.dev(),
+            ino: m.ino(),
+        },
+    };
+    let get_selected = |e: &ReadSelection| {
+        read_selected(
+            &f.store,
+            &codec::canonical(&q),
+            Instant::now() + Duration::from_secs(3),
+            Some(e),
+        )
+    };
+    let before = snapshot(&f.store);
+    assert_eq!(
+        octets(&get_selected(&expected).unwrap()),
+        b"selected native-owned result"
+    );
+    for field in 0..5 {
+        let mut foreign = expected.clone();
+        match field {
+            0 => foreign.binding.authority_id = "foreign".into(),
+            1 => foreign.binding.workspace_id = "foreign".into(),
+            2 => foreign.binding.epoch = "foreign".into(),
+            3 => foreign.root_identity.dev ^= 1,
+            _ => foreign.root_identity.ino ^= 1,
+        }
+        assert_eq!(
+            get_selected(&foreign).unwrap_err(),
+            Error::Invalid("selector_mismatch")
+        );
+    }
+    assert_eq!(snapshot(&f.store), before);
+    let metadata = f.query(&request, "result");
+    fs::write(
+        artifact_path(&f, &metadata["seal"]["transcript"]),
+        b"corrupt transcript",
+    )
+    .unwrap();
+    let mut foreign = expected.clone();
+    foreign.binding.epoch = "foreign".into();
+    // Root and binding failure must precede native artifact reads/verification.
+    assert_eq!(
+        get_selected(&foreign).unwrap_err(),
+        Error::Invalid("selector_mismatch")
+    );
+    foreign = expected.clone();
+    foreign.root_identity.ino ^= 1;
+    assert_eq!(
+        get_selected(&foreign).unwrap_err(),
+        Error::Invalid("selector_mismatch")
+    );
+    assert_eq!(
+        get_selected(&expected).unwrap_err(),
+        Error::Unknown("artifact_corrupt")
+    );
+}
+
+#[test]
 fn result_read_exact_chunks_reassemble_full_raw_digest_and_eof() {
     let bytes: Vec<u8> = (0..70001).map(|i| (i % 256) as u8).collect();
     let (f, mut q, request) = sealed(&bytes);

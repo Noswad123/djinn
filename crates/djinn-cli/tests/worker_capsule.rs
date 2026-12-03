@@ -139,6 +139,211 @@ impl Drop for Fixture {
 fn caller() -> Value {
     json!({"authority_id":"test-authority","run_id":"test-run","assignment_id":"test-assignment","attempt_id":"test-attempt"})
 }
+
+fn expected_flags(f: &Fixture) -> Vec<String> {
+    let m = fs::metadata(f.0.join("authority")).unwrap();
+    [
+        "--expected-authority-id".into(),
+        "test-authority".into(),
+        "--expected-workspace-id".into(),
+        "test-workspace".into(),
+        "--expected-epoch".into(),
+        "test-epoch".into(),
+        "--expected-store-device".into(),
+        m.dev().to_string(),
+        "--expected-store-inode".into(),
+        m.ino().to_string(),
+    ]
+    .into()
+}
+
+#[test]
+fn selected_read_flags_are_all_or_none_canonical_and_no_effect() {
+    let f = Fixture::new();
+    let (_, receipt) = f.run("reserve", Some(&reserve()), Some(&consent()));
+    let flags = expected_flags(&f);
+    let before = stamp(&f.0.join("authority"));
+    for verb in ["lookup", "inspect", "result", "result-read"] {
+        let q = match verb {
+            "lookup" => {
+                json!({"contract":"coven-djinn-pilot.v1","caller":caller(),"target_operation":"reserve","request_id":"test-reserve"})
+            }
+            "result-read" => {
+                let q = selector(&receipt);
+                json!({"contract":"djinn.worker-result-read.v1","caller":caller(),
+                "reservation_ref":q["reservation_ref"],"seal_ref":{"id":"unknown","sha256":"0".repeat(64)},
+                "artifact_ref":{"id":"unknown","sha256":"0".repeat(64)},"offset":0,"max_bytes":16})
+            }
+            _ => selector(&receipt),
+        };
+        let command = || {
+            let mut cmd = f.command(verb, Some(&q), None, None);
+            if verb == "result-read" {
+                cmd.arg("--trust-local-controller");
+            }
+            cmd
+        };
+        let mut cmd = command();
+        cmd.args(&flags);
+        let (code, value) = f.wait(cmd.spawn().unwrap());
+        assert_eq!(
+            code,
+            if matches!(verb, "lookup" | "inspect") {
+                0
+            } else {
+                2
+            }
+        );
+        assert_eq!(
+            value["outcome"],
+            if matches!(verb, "lookup" | "inspect") {
+                "found"
+            } else {
+                "not_available"
+            }
+        );
+        for index in 0..5 {
+            let mut cmd = command();
+            cmd.args(&flags[index * 2..index * 2 + 2]);
+            let output = cmd.output().unwrap();
+            assert!(!output.status.success());
+            assert!(output.stdout.is_empty());
+            assert!(!output.stderr.is_empty());
+        }
+        for (index, invalid) in [
+            (1, ""),
+            (3, ""),
+            (5, ""),
+            (7, "01"),
+            (7, "+1"),
+            (9, "18446744073709551616"),
+            (9, "-0"),
+        ] {
+            let mut changed = flags.clone();
+            changed[index] = invalid.into();
+            let mut cmd = command();
+            // Equals-form keeps malformed signed values inside the argument,
+            // rather than exercising clap's unknown-option handling.
+            for pair in changed.chunks(2) {
+                cmd.arg(format!("{}={}", pair[0], pair[1]));
+            }
+            let (code, value) = f.wait(cmd.spawn().unwrap());
+            assert_ne!(code, 0);
+            assert_eq!(value["outcome"], "invalid_request");
+            if verb == "result-read" {
+                assert_eq!(
+                    value,
+                    json!({"contract":"djinn.worker-result-read.v1","outcome":"invalid_request","reason":"schema_invalid"})
+                );
+            }
+        }
+        for index in [1, 3, 5, 7, 9] {
+            let mut changed = flags.clone();
+            changed[index] = if index < 7 {
+                "foreign".into()
+            } else {
+                "0".into()
+            };
+            let mut cmd = command();
+            cmd.args(changed);
+            let (code, value) = f.wait(cmd.spawn().unwrap());
+            assert_ne!(code, 0);
+            assert!(value.get("bytes").is_none());
+        }
+        for index in [1, 3, 5] {
+            for invalid in [
+                "x".repeat(129),
+                String::from_utf8(vec![0xc3, 0xa9]).unwrap(),
+            ] {
+                let mut changed = flags.clone();
+                changed[index] = invalid;
+                let mut cmd = command();
+                cmd.args(changed);
+                let (code, value) = f.wait(cmd.spawn().unwrap());
+                assert_eq!(code, 1);
+                assert_eq!(value["outcome"], "invalid_request");
+            }
+        }
+    }
+    assert_eq!(stamp(&f.0.join("authority")), before);
+    let q = json!({"contract":"djinn.worker-result-read.v1","caller":caller(),"reservation_ref":selector(&receipt)["reservation_ref"],
+        "seal_ref":{"id":"unknown","sha256":"0".repeat(64)},"artifact_ref":{"id":"unknown","sha256":"0".repeat(64)},"offset":0,"max_bytes":16});
+    let mut cmd = f.command("result-read", Some(&q), None, None);
+    cmd.args(&flags);
+    assert_eq!(f.wait(cmd.spawn().unwrap()).1["reason"], "unauthorized");
+    fs::rename(f.0.join("authority"), f.0.join("retained-authority")).unwrap();
+    let mut cmd = f.command("result-read", Some(&q), None, None);
+    cmd.args(&flags).arg("--trust-local-controller");
+    assert_eq!(f.wait(cmd.spawn().unwrap()).1["outcome"], "unknown");
+    assert!(!f.0.join("authority").exists());
+}
+
+#[test]
+fn selected_reads_preserve_valid_hyphen_prefixed_binding_ids() {
+    for (authority, workspace, epoch) in [
+        ("-authority", "-workspace", "-epoch"),
+        ("--expected-workspace-id", "--expected-epoch", "--store"),
+    ] {
+        let f = Fixture::new();
+        let mut request = reserve();
+        request["caller"]["authority_id"] = authority.into();
+        let mut grant = consent();
+        grant["caller"] = request["caller"].clone();
+        grant["authority_id"] = authority.into();
+        grant["workspace_id"] = workspace.into();
+        grant["epoch"] = epoch.into();
+        let (code, receipt) = f.run("reserve", Some(&request), Some(&grant));
+        assert_eq!(code, 0, "{receipt}");
+        assert_eq!(receipt["outcome"], "reserved");
+        let mut flags = expected_flags(&f);
+        flags[1] = authority.into();
+        flags[3] = workspace.into();
+        flags[5] = epoch.into();
+        let mut selected = selector(&receipt);
+        selected["caller"] = request["caller"].clone();
+        let before = stamp(&f.0.join("authority"));
+        for verb in ["lookup", "inspect", "result", "result-read"] {
+            let q = match verb {
+                "lookup" => {
+                    json!({"contract":"coven-djinn-pilot.v1","caller":request["caller"],"target_operation":"reserve","request_id":request["request_id"]})
+                }
+                "result-read" => {
+                    json!({"contract":"djinn.worker-result-read.v1","caller":request["caller"],"reservation_ref":selected["reservation_ref"],
+                    "seal_ref":{"id":"unknown","sha256":"0".repeat(64)},"artifact_ref":{"id":"unknown","sha256":"0".repeat(64)},"offset":0,"max_bytes":16})
+                }
+                _ => selected.clone(),
+            };
+            let mut cmd = f.command(verb, Some(&q), None, None);
+            for pair in flags.chunks(2) {
+                cmd.arg(format!("{}={}", pair[0], pair[1]));
+            }
+            if verb == "result-read" {
+                cmd.arg("--trust-local-controller");
+            }
+            let (code, value) = f.wait(cmd.spawn().unwrap());
+            assert_eq!(
+                code,
+                if matches!(verb, "lookup" | "inspect") {
+                    0
+                } else {
+                    2
+                },
+                "{value}"
+            );
+            assert_eq!(value["selector"], q);
+            assert_eq!(
+                value["outcome"],
+                if matches!(verb, "lookup" | "inspect") {
+                    "found"
+                } else {
+                    "not_available"
+                }
+            );
+        }
+        assert_eq!(stamp(&f.0.join("authority")), before);
+    }
+}
+
 fn consent() -> Value {
     json!({"schema":"djinn.worker-local-consent.v1","authorization_id":"test-consent","authority_id":"test-authority","workspace_id":"test-workspace","epoch":"test-epoch","caller":caller(),"valid_from_unix_ms":0,"expires_unix_ms":9007199254740991u64,"revoked":false,"admission":null})
 }
@@ -577,6 +782,14 @@ fn production_cli_owned_loop_reads_selected_file_seals_and_replays_without_resta
     );
     assert_eq!(chunk["complete"], true);
     assert_eq!(chunk.as_object().unwrap().len(), 7);
+    let mut selected = f.command("result-read", Some(&chunk_selector), None, None);
+    selected
+        .arg("--trust-local-controller")
+        .args(expected_flags(&f));
+    assert_eq!(f.wait(selected.spawn().unwrap()), (0, chunk));
+    let mut selected = f.command("result", Some(&q), None, None);
+    selected.args(expected_flags(&f));
+    assert_eq!(f.wait(selected.spawn().unwrap()), result);
     assert_eq!(f.run("result", Some(&q), None), result);
     assert_eq!(
         server.count(),

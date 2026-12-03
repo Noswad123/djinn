@@ -82,6 +82,13 @@ pub struct Authority {
     path: PathBuf,
     dir: Dir,
 }
+/// Optional expected selection DATA, not a grant. Checked against the opened
+/// directory and the same snapshot used by each selected read.
+#[derive(Clone, Debug)]
+pub(super) struct ReadSelection {
+    pub binding: Binding,
+    pub root_identity: super::fs::Identity,
+}
 impl Authority {
     #[cfg(test)]
     pub(super) fn synthetic_identity_roundtrip(&self, identity: super::fs::Identity) -> Result<()> {
@@ -112,6 +119,14 @@ impl Authority {
         })
     }
     fn load_verified(&self) -> Result<State> {
+        self.load_verified_selected(None)
+    }
+    fn load_verified_selected(&self, expected: Option<&ReadSelection>) -> Result<State> {
+        if let Some(expected) = expected {
+            if self.dir.identity()? != expected.root_identity {
+                return Err(Error::Unknown("selection_mismatch"));
+            }
+        }
         let bytes = self
             .dir
             .read("authority.json", STORE_LIMIT)
@@ -127,6 +142,11 @@ impl Authority {
         }
         let state: State = serde_json::from_value(v["body"].clone())
             .map_err(|_| Error::Unknown("authority_corrupt"))?;
+        if expected.is_some_and(|e| e.binding != state.binding) {
+            return Err(Error::Unknown("selection_mismatch"));
+        }
+        // Binding precedes artifact verification, and there is no unchecked
+        // second load between this check and response derivation.
         self.validate(&state).map_err(|error| match error {
             Error::Unknown("artifact_corrupt") => error,
             _ => Error::Unknown("authority_corrupt"),
@@ -502,8 +522,21 @@ impl Authority {
         }
     }
     pub fn query(&self, selector: &Value, kind: &str) -> Result<Value> {
+        self.query_selected(selector, kind, None)
+    }
+    pub(super) fn query_selected(
+        &self,
+        selector: &Value,
+        kind: &str,
+        expected: Option<&ReadSelection>,
+    ) -> Result<Value> {
         dto::selector(selector, kind == "lookup")?;
-        let s = self.load()?;
+        let s = self
+            .load_verified_selected(expected)
+            .map_err(|error| match error {
+                Error::Unknown("artifact_corrupt") => Error::Unknown("authority_corrupt"),
+                other => other,
+            })?;
         if selector["caller"]["authority_id"] != s.binding.authority_id {
             return Err(Error::Unknown("foreign_authority"));
         }
@@ -540,12 +573,16 @@ impl Authority {
     pub(super) fn selected_result(
         &self,
         selector: &Value,
+        expected: Option<&ReadSelection>,
     ) -> Result<super::result_read::Selection> {
         use super::result_read::Selection;
-        let s = self.load_verified().map_err(|error| match error {
-            Error::Unknown("artifact_corrupt") => error,
-            _ => Error::Unknown("authority_unavailable"),
-        })?;
+        let s = self
+            .load_verified_selected(expected)
+            .map_err(|error| match error {
+                Error::Unknown("artifact_corrupt") => error,
+                Error::Unknown("selection_mismatch") => error,
+                _ => Error::Unknown("authority_unavailable"),
+            })?;
         if selector["caller"]["authority_id"] != s.binding.authority_id {
             return Err(Error::Invalid("selector_mismatch"));
         }

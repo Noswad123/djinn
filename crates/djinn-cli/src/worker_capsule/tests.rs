@@ -11,6 +11,71 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 const VECTORS: &[u8] = include_bytes!("pilot-contract-v1-vectors.json");
+
+#[test]
+fn selected_queries_bind_open_root_and_same_snapshot_without_effects() {
+    let f = Fixture::new();
+    let (request, _) = f.admit();
+    let metadata = hostfs::metadata(&f.store).unwrap();
+    let expected = authority::ReadSelection {
+        binding: Binding {
+            authority_id: request["caller"]["authority_id"].as_str().unwrap().into(),
+            workspace_id: "synthetic-workspace".into(),
+            epoch: "synthetic-epoch".into(),
+        },
+        root_identity: fs::Identity {
+            dev: metadata.dev(),
+            ino: metadata.ino(),
+        },
+    };
+    let before = snapshot(&f.store);
+    let a = Authority::read_only(&f.store).unwrap();
+    for kind in ["lookup", "inspect", "result"] {
+        let selector = if kind == "lookup" {
+            json!({"contract":dto::CONTRACT,"caller":request["caller"],"target_operation":"admit","request_id":request["request_id"]})
+        } else {
+            json!({"contract":dto::CONTRACT,"caller":request["caller"],"reservation_ref":request["payload"]["reservation_ref"]})
+        };
+        assert_eq!(
+            a.query_selected(&selector, kind, Some(&expected)).unwrap(),
+            a.query(&selector, kind).unwrap()
+        );
+        for field in 0..5 {
+            let mut foreign = expected.clone();
+            match field {
+                0 => foreign.binding.authority_id = "foreign".into(),
+                1 => foreign.binding.workspace_id = "foreign".into(),
+                2 => foreign.binding.epoch = "foreign".into(),
+                3 => foreign.root_identity.dev ^= 1,
+                _ => foreign.root_identity.ino ^= 1,
+            }
+            assert_eq!(
+                a.query_selected(&selector, kind, Some(&foreign))
+                    .unwrap_err(),
+                Error::Unknown("selection_mismatch")
+            );
+        }
+    }
+    assert_eq!(snapshot(&f.store), before);
+    // A copied valid snapshot has identical receipts, but its actual binding is
+    // checked again on this read, not cached from the earlier successful read.
+    let path = f.store.join("authority.json");
+    let original = hostfs::read(&path).unwrap();
+    let mut state = codec::parse_bounded(&original, 32 << 20).unwrap();
+    state["body"]["binding"]["epoch"] = "foreign-copy-epoch".into();
+    state["sha256"] = codec::sha(&codec::canonical(&state["body"])).into();
+    hostfs::write(&path, codec::canonical(&state)).unwrap();
+    let selector = json!({"contract":dto::CONTRACT,"caller":request["caller"],"reservation_ref":request["payload"]["reservation_ref"]});
+    assert_eq!(
+        a.query_selected(&selector, "inspect", Some(&expected))
+            .unwrap_err(),
+        Error::Unknown("selection_mismatch")
+    );
+    assert!(a.query(&selector, "inspect").is_ok());
+    let missing = f.path.join("missing-selected-store");
+    assert!(Authority::read_only(&missing).is_err());
+    assert!(!missing.exists());
+}
 fn vectors() -> Value {
     codec::parse(VECTORS).unwrap()
 }

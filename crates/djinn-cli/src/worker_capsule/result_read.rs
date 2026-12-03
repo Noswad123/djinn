@@ -1,6 +1,9 @@
 //! Opt-in cooperative controller read, separate from unchanged pilot result DTOs.
 //! Never export transcripts, private envelopes, Owner hashes or caller-chosen paths.
-use super::{authority::Authority, cli, codec, dto, Error, Result};
+use super::{
+    authority::{Authority, ReadSelection},
+    cli, codec, dto, Error, Result,
+};
 use serde_json::{json, Value};
 use std::path::Path;
 use std::time::{Duration, Instant};
@@ -17,6 +20,14 @@ pub(super) enum Selection {
 }
 
 pub(super) fn run(store: &Path, request: &Path, trusted: bool) -> (Value, i32) {
+    run_selected(store, request, trusted, None)
+}
+pub(super) fn run_selected(
+    store: &Path,
+    request: &Path,
+    trusted: bool,
+    expected: Option<&ReadSelection>,
+) -> (Value, i32) {
     // This check precedes even request-file reads, not just authority/artifact opens.
     // It represents explicit cooperative invocation, not malicious same-UID isolation.
     let result = if trusted {
@@ -27,7 +38,7 @@ pub(super) fn run(store: &Path, request: &Path, trusted: bool) -> (Value, i32) {
                 Error::Invalid("deadline") => Error::Unknown("read_deadline"),
                 _ => Error::Invalid("schema_invalid"),
             })
-            .and_then(|raw| read(store, &raw, deadline))
+            .and_then(|raw| read_selected(store, &raw, deadline, expected))
     } else {
         Err(Error::Invalid("unauthorized"))
     };
@@ -101,12 +112,26 @@ fn bounded(value: Value) -> Result<Value> {
     }
 }
 
+#[cfg(test)]
 fn read(store: &Path, raw: &[u8], deadline: Instant) -> Result<Value> {
+    read_selected(store, raw, deadline, None)
+}
+fn read_selected(
+    store: &Path,
+    raw: &[u8],
+    deadline: Instant,
+    expected: Option<&ReadSelection>,
+) -> Result<Value> {
     let selector = selector(raw)?;
     check_deadline(deadline)?;
     let authority =
         Authority::read_only(store).map_err(|_| Error::Unknown("authority_unavailable"))?;
-    let selected = authority.selected_result(&selector)?;
+    let selected = authority
+        .selected_result(&selector, expected)
+        .map_err(|error| match error {
+            Error::Unknown("selection_mismatch") => Error::Invalid("selector_mismatch"),
+            other => other,
+        })?;
     // Cooperative boundary checks only: synchronous kernel I/O is not preempted.
     check_deadline(deadline)?;
     let mut response = json!({"contract":CONTRACT,"selector":selector,"outcome":"not_found",
