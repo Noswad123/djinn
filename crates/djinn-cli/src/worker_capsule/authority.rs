@@ -660,9 +660,17 @@ impl Authority {
         Ok(Some(a.clone()))
     }
     /// The child cannot run until its complete input is released by EOF. Serialize
-    /// that release against cancel commits, rather than a racy check-then-send.
-    /// The closure is one local socket shutdown, never model/tool execution.
-    pub fn dispatch(&self, owner: &Owner, release: impl FnOnce() -> Result<()>) -> Result<bool> {
+    /// that release against cancel commits and resolve current exact consent,
+    /// rather than a racy check-then-send. Resolver currentness is cooperative,
+    /// not atomic revocation against external filesystem changes.
+    /// The closure writes the one withheld required input byte and shuts down the
+    /// local socket's write side, never performing model/tool execution.
+    pub fn dispatch(
+        &self,
+        owner: &Owner,
+        consent: &dyn Consent,
+        release: impl FnOnce() -> Result<()>,
+    ) -> Result<bool> {
         let _lock = self.dir.lock()?;
         let s = self.load()?;
         let a = s
@@ -676,6 +684,13 @@ impl Authority {
         }
         if !a.observation["cancellation_ref"].is_null() {
             return Ok(false);
+        }
+        let admission = a
+            .admission
+            .as_ref()
+            .ok_or(Error::Unknown("admission_missing"))?;
+        if consent.resolve_admission(admission, now())? != s.binding {
+            return Err(Error::Invalid("authority_binding_mismatch"));
         }
         release()?;
         Ok(true)

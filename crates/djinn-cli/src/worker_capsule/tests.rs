@@ -1486,6 +1486,76 @@ fn review_local_u64_identity_roundtrip_lookup_cancel_and_claim() {
 }
 
 #[test]
+fn release_resolves_exact_retained_admission_and_binding_without_resetting_claim() {
+    struct Current<'a> {
+        request: &'a Value,
+        binding: Binding,
+        not_before: u64,
+        calls: std::cell::Cell<usize>,
+    }
+    impl Consent for Current<'_> {
+        fn caller(&self, _: &Value, _: u64) -> Result<Binding> {
+            panic!("dispatch must use the exact admission resolver")
+        }
+        fn admission(&self, _: &Value, _: u64) -> Result<()> {
+            panic!("dispatch must use the exact admission resolver")
+        }
+        fn resolve_admission(&self, request: &Value, now: u64) -> Result<Binding> {
+            assert_eq!(request, self.request);
+            assert!(now >= self.not_before);
+            self.calls.set(self.calls.get() + 1);
+            Ok(self.binding.clone())
+        }
+    }
+    for field in ["authority", "workspace", "epoch"] {
+        let f = Fixture::new();
+        let (r, receipt) = f.admit();
+        let granted = Granted(r["caller"].clone());
+        let a = Authority::read_only(&f.store).unwrap();
+        let reference = dto::receipt_ref(&receipt).unwrap();
+        let claim = a
+            .claim(&r["caller"], &reference, &granted)
+            .unwrap()
+            .unwrap();
+        let mut binding = granted.caller(&r["caller"], authority::now()).unwrap();
+        match field {
+            "authority" => binding.authority_id = "foreign".into(),
+            "workspace" => binding.workspace_id = "foreign".into(),
+            _ => binding.epoch = "foreign".into(),
+        }
+        let consent = Current {
+            request: &r,
+            binding,
+            not_before: authority::now(),
+            calls: std::cell::Cell::new(0),
+        };
+        let before = snapshot(&f.store);
+        assert_eq!(
+            a.dispatch(&claim.owner, &consent, || panic!(
+                "foreign binding released"
+            ))
+            .unwrap_err(),
+            Error::Invalid("authority_binding_mismatch")
+        );
+        assert_eq!(consent.calls.get(), 1);
+        assert_eq!(snapshot(&f.store), before);
+        assert!(a
+            .claim(&r["caller"], &reference, &granted)
+            .unwrap()
+            .is_none());
+        let o = f.query(&r, "inspect")["observation"].clone();
+        assert_eq!(o["state"], "start_unknown");
+        assert_eq!(o["local_termination"], "not_observed");
+        let body = codec::parse_bounded(
+            &hostfs::read(f.store.join("authority.json")).unwrap(),
+            32 << 20,
+        )
+        .unwrap();
+        assert_eq!(body["body"]["attempts"][0]["task"]["capacity_held"], true);
+    }
+}
+
+#[test]
 fn review_historical_replay_cannot_supply_current_exact_claim_consent() {
     struct Denied(Granted);
     impl Consent for Denied {

@@ -29,9 +29,15 @@ const INPUT_CAP: usize = 4 << 20;
 const OUTPUT_CAP: usize = (9 << 20) + 1024;
 const JOIN_BUDGET: Duration = Duration::from_secs(2);
 
+#[cfg(test)]
+type Signal = std::sync::Arc<dyn Fn(u32) -> std::io::Result<()> + Send + Sync>;
+
 struct Owned {
     child: Child,
     status: Option<ExitStatus>,
+    input: UnixStream,
+    #[cfg(test)]
+    signal: Signal,
 }
 impl Owned {
     fn wait(&mut self) -> Result<Option<ExitStatus>> {
@@ -49,18 +55,29 @@ impl Owned {
         if let Some(status) = self.wait()? {
             return Ok(status);
         }
-        // SAFETY: only this owned Child's group; PID cannot be reused until reap.
-        unsafe {
-            libc::kill(-(self.child.id() as i32), libc::SIGKILL);
-        }
+        #[cfg(test)]
+        let _ = (self.signal)(self.child.id());
+        #[cfg(not(test))]
+        let _ = signal_group(self.child.id());
         join_until(Instant::now() + JOIN_BUDGET, || self.wait())
     }
 }
 impl Drop for Owned {
     fn drop(&mut self) {
+        // Before release, early errors close the incomplete prefix before
+        // stop/join. This shutdown-only clone never writes the required byte.
+        let _ = self.input.shutdown(Shutdown::Write);
         if self.status.is_none() {
             let _ = self.stop();
         }
+    }
+}
+fn signal_group(pid: u32) -> std::io::Result<()> {
+    // SAFETY: only an owned Child's group; PID cannot be reused until reap.
+    if unsafe { libc::kill(-(pid as i32), libc::SIGKILL) } == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
     }
 }
 fn join_until<T>(deadline: Instant, mut joined: impl FnMut() -> Result<Option<T>>) -> Result<T> {
@@ -105,6 +122,18 @@ trait Schedule {
     }
     fn budget(&self) -> Duration {
         Duration::from_secs(60)
+    }
+    #[cfg(test)]
+    fn signal(&self) -> Signal {
+        std::sync::Arc::new(signal_group)
+    }
+    #[cfg(test)]
+    fn write_final(&mut self, socket: &mut UnixStream, last: u8) -> std::io::Result<usize> {
+        socket.write(&[last])
+    }
+    #[cfg(test)]
+    fn release_eof(&mut self, socket: &mut UnixStream) -> std::io::Result<()> {
+        socket.shutdown(Shutdown::Write)
     }
 }
 struct Production;
@@ -181,6 +210,9 @@ fn encode_input(
     if packet.len() > cap.min(INPUT_CAP) {
         return Err(Error::Invalid("owned_input_limit"));
     }
+    if packet.first() != Some(&b'{') || packet.last() != Some(&b'}') {
+        return Err(Error::Unknown("owned_input"));
+    }
     Ok(packet)
 }
 fn execute_scheduled(
@@ -200,6 +232,9 @@ fn execute_scheduled(
     // provider bytes (including whitespace/escapes) and its frozen credential ref.
     let provider = Provider::read(provider_path, request)?;
     let packet = encode_input(store, request, &preview, &provider, schedule.input_cap())?;
+    // The canonical object's required closing brace is never buffered before
+    // authorization. Even failed stop/join followed by drop leaves invalid JSON.
+    let prefix = &packet[..packet.len() - 1];
     schedule.checkpoint(Phase::BeforeClaim)?;
     let Some(claim) = authority.claim(&request["caller"], &reference, consent)? else {
         return Ok(false);
@@ -231,6 +266,9 @@ fn execute_scheduled(
     socket
         .set_nonblocking(true)
         .map_err(|_| Error::Unknown("owned_channel"))?;
+    let abort_input = socket
+        .try_clone()
+        .map_err(|_| Error::Unknown("owned_channel"))?;
     let stdin: OwnedFd = peer.into();
     let parent = std::process::id();
     let mut command = schedule.command()?;
@@ -260,6 +298,9 @@ fn execute_scheduled(
     let mut owned = Owned {
         child,
         status: None,
+        input: abort_input,
+        #[cfg(test)]
+        signal: schedule.signal(),
     };
     let deadline = Instant::now() + schedule.budget().min(Duration::from_secs(60));
     schedule.checkpoint(Phase::AfterSpawn {
@@ -270,8 +311,8 @@ fn execute_scheduled(
     let mut output = Vec::new();
     let mut released = false;
     loop {
-        if written < packet.len() {
-            match socket.write(&packet[written..]) {
+        if written < prefix.len() {
+            match socket.write(&prefix[written..]) {
                 Ok(0) => return Err(Error::Unknown("owned_input_closed")),
                 Ok(n) => written += n,
                 Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
@@ -279,23 +320,33 @@ fn execute_scheduled(
             }
         } else if !released && Instant::now() < deadline {
             schedule.checkpoint(Phase::BeforeInputRelease)?;
-            // Input is not runnable until EOF. This release is serialized with
-            // cancel commits; a retained ACK always wins before provider dispatch.
-            let release = authority.dispatch(&claim.owner, || {
-                if Instant::now() >= deadline {
-                    return Err(Error::Invalid("deadline"));
-                }
-                socket
-                    .shutdown(Shutdown::Write)
-                    .map_err(|_| Error::Unknown("owned_channel"))
+            // Both the required final byte and EOF are released under the same
+            // current-consent/cancel lock. Never retry this one-shot release.
+            let release = authority.dispatch(&claim.owner, consent, || {
+                release_input(
+                    &mut socket,
+                    packet[packet.len() - 1],
+                    deadline,
+                    #[cfg(test)]
+                    schedule,
+                )
             });
             let withheld_cause = match release {
                 Ok(true) => None,
                 Ok(false) => Some("cancelled"),
                 Err(Error::Invalid("deadline")) => Some("deadline"),
-                Err(e) => return Err(e),
+                Err(e) => {
+                    // Denied/incomplete input can safely reach EOF even if kill
+                    // fails. If the final byte was sent, release is uncertain,
+                    // not proof of nonexecution. Only a join proves local stop.
+                    let _ = socket.shutdown(Shutdown::Write);
+                    owned.stop()?;
+                    authority.terminate_without_seal(&claim.owner, "unknown")?;
+                    return Err(e);
+                }
             };
             if let Some(cause) = withheld_cause {
+                let _ = socket.shutdown(Shutdown::Write);
                 owned.stop()?;
                 authority.terminate_without_seal(&claim.owner, cause)?;
                 return Ok(true);
@@ -336,7 +387,14 @@ fn execute_scheduled(
             None
         };
         if let Some(cause) = cause {
+            if !released {
+                let _ = socket.shutdown(Shutdown::Write);
+            }
             let status = owned.stop()?;
+            if !released {
+                authority.terminate_without_seal(&claim.owner, cause)?;
+                return Ok(true);
+            }
             return finish_reaped(
                 &authority,
                 &claim.owner,
@@ -352,6 +410,31 @@ fn execute_scheduled(
         }
         std::thread::sleep(Duration::from_millis(5));
     }
+}
+
+fn release_input(
+    socket: &mut UnixStream,
+    last: u8,
+    deadline: Instant,
+    #[cfg(test)] schedule: &mut impl Schedule,
+) -> Result<()> {
+    if Instant::now() >= deadline {
+        return Err(Error::Invalid("deadline"));
+    }
+    // One byte cannot be partially written. WouldBlock/error is not retried:
+    // the caller closes input and joins, preserving any release uncertainty.
+    #[cfg(not(test))]
+    let written = socket.write(&[last]);
+    #[cfg(test)]
+    let written = schedule.write_final(socket, last);
+    if written.ok() != Some(1) {
+        return Err(Error::Unknown("owned_input_closed"));
+    }
+    #[cfg(not(test))]
+    let eof = socket.shutdown(Shutdown::Write);
+    #[cfg(test)]
+    let eof = schedule.release_eof(socket);
+    eof.map_err(|_| Error::Unknown("owned_channel"))
 }
 
 fn drain_available(socket: &mut UnixStream, output: &mut Vec<u8>) -> Result<bool> {
@@ -500,7 +583,8 @@ pub fn child_main() -> i32 {
     let run: Result<()> = (|| {
         let mut bytes = Vec::new();
         // NO provider/tool/runtime effects before full input EOF. The parent
-        // releases that EOF only under the authority's cancel/dispatch lock.
+        // releases complete input (the required final byte plus EOF) only under
+        // the authority's current-consent/cancel/dispatch lock.
         (&mut channel)
             .take(INPUT_CAP as u64 + 1)
             .read_to_end(&mut bytes)
