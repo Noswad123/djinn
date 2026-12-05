@@ -24,6 +24,7 @@ test("SIGHUP clears title and disposes scoped resources once", async () => {
   const ready = new Promise<void>((resolve) => {
     started = resolve
   })
+  let api: TuiPluginApi | undefined
   let disposes = 0
 
   try {
@@ -37,7 +38,8 @@ test("SIGHUP clears title and disposes scoped resources once", async () => {
         events: events.source,
         args: {},
         pluginHost: {
-          async start() {
+          async start(input) {
+            api = input.api
             started()
           },
           async dispose() {
@@ -47,6 +49,12 @@ test("SIGHUP clears title and disposes scoped resources once", async () => {
       }).pipe(Effect.provide(AppNodeBuilder.build(Global.node))),
     )
     await ready
+    await setup.renderOnce()
+    expect(titles.at(-1)).toBe("Djinn")
+    api?.route.register([{ name: "demo-plugin", render: () => null }])
+    api?.route.navigate("demo-plugin")
+    await setup.renderOnce()
+    expect(titles.at(-1)).toBe("demo-plugin")
     process.emit("SIGHUP")
     await task
 
@@ -60,17 +68,32 @@ test("SIGHUP clears title and disposes scoped resources once", async () => {
   }
 })
 
-test("app.exit prints the session epilogue after scoped cleanup", async () => {
+test.each([
+  ...[
+    "Demo session",
+    "A session title that is longer than forty!",
+    "Long session title ".repeat(32) + "complete suffix",
+    "\u65e5\u672c\u8a9e\ud83d\ude80".repeat(60) + " complete suffix",
+    "A session title with a legitimate literal suffix...",
+  ].map((title) => ({ title, terminalTitle: title })),
+  { title: "New session - 2026-11-20T00:00:00.000Z", terminalTitle: "Djinn" },
+])("app.exit preserves session title '$title' and clears terminal title", async ({ title, terminalTitle }) => {
   const setup = await createTestRenderer({ width: 80, height: 24, useThread: false })
   const core = await import("@opentui/core")
   mock.module("@opentui/core", () => ({ ...core, createCliRenderer: async () => setup.renderer }))
+  const titles: string[] = []
+  const setTitle = setup.renderer.setTerminalTitle.bind(setup.renderer)
+  setup.renderer.setTerminalTitle = (title) => {
+    titles.push(title)
+    setTitle(title)
+  }
   const events = createEventSource()
   const calls = createFetch((url) => {
     if (url.pathname === "/session")
       return json([
         {
           id: "dummy",
-          title: "Demo session",
+          title,
           slug: "dummy",
           projectID: "project",
           directory,
@@ -115,10 +138,15 @@ test("app.exit prints the session epilogue after scoped cleanup", async () => {
     await ready
     await setup.renderOnce()
     await setup.renderOnce()
+    expect(titles.at(-1)).toBe(terminalTitle)
+    const session = api?.state.session.get("dummy")
+    expect(session?.title).toBe(title)
     api?.keymap.dispatchCommand("app.exit")
     await task
 
-    expect(stdout).toContain("Demo session")
+    expect(titles.at(-1)).toBe("")
+    expect(session?.title).toBe(title)
+    if (title === "Demo session") expect(stdout).toContain(title)
     expect(stdout).toContain("djinn -s dummy")
   } finally {
     process.stdout.write = originalWrite
