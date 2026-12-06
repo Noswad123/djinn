@@ -35,6 +35,17 @@ describe("McpOAuthProvider.redirectUrl", () => {
 })
 
 describe("McpOAuthProvider.clientMetadata", () => {
+  test("uses Djinn metadata without changing OAuth registration settings", () => {
+    expect(makeProvider({}).clientMetadata).toEqual({
+      redirect_uris: ["http://127.0.0.1:19876/mcp/oauth/callback"],
+      client_name: "Djinn",
+      client_uri: "https://github.com/Noswad123/djinn",
+      grant_types: ["authorization_code", "refresh_token"],
+      response_types: ["code"],
+      token_endpoint_auth_method: "none",
+    })
+  })
+
   test("includes redirect_uris from redirectUrl", () => {
     const provider = makeProvider({ callbackPort: 6620 })
     expect(provider.clientMetadata.redirect_uris).toEqual([`http://127.0.0.1:6620${OAUTH_CALLBACK_PATH}`])

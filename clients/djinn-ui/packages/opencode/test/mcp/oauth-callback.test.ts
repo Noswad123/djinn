@@ -74,6 +74,10 @@ describe("McpOAuthCallback.ensureRunning", () => {
     const response = await fetch(`${redirectUri}?code=code&state=success`)
 
     expect(response.status).toBe(200)
+    const body = await response.text()
+    expect(body).toContain("Authorization successful · Djinn</title>")
+    expect(body).toContain('aria-label="Djinn"')
+    expect(body).not.toContain("OpenCode")
     expect(await callback).toBe("code")
     expect(McpOAuthCallback.isRunning()).toBe(false)
   })
@@ -91,6 +95,9 @@ describe("McpOAuthCallback.ensureRunning", () => {
     expect(response.headers.get("content-type")).toBe("text/html; charset=utf-8")
     expect(body).toContain("&lt;script&gt;alert(&quot;xss&quot; &amp; &#39;more&#39;)&lt;/script&gt;")
     expect(body).not.toContain(error)
+    expect(body).toContain("Authorization failed · Djinn</title>")
+    expect(body).toContain("Close this window and try again from Djinn.")
+    expect(body).not.toContain("OpenCode")
   })
 
   test("keeps normal provider errors readable", async () => {
