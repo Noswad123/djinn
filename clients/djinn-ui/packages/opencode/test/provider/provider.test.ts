@@ -3,7 +3,7 @@ import { mkdir, unlink } from "fs/promises"
 import path from "path"
 import { LayerNode } from "@opencode-ai/core/effect/layer-node"
 import { AppNodeBuilder } from "@opencode-ai/core/effect/app-node-builder"
-import { Effect, Layer } from "effect"
+import { Cause, Effect, Exit, Layer } from "effect"
 import { ModelsDev } from "@opencode-ai/core/models-dev"
 import { FSUtil } from "@opencode-ai/core/fs-util"
 import { CrossSpawnSpawner } from "@opencode-ai/core/cross-spawn-spawner"
@@ -11,6 +11,7 @@ import { Global } from "@opencode-ai/core/global"
 import { disposeAllInstances, provideInstanceEffect, tmpdirScoped, TestInstance } from "../fixture/fixture"
 import { markPluginDependenciesReady } from "../fixture/plugin"
 import { Auth } from "@/auth"
+import { LEGACY_IMPORTED, withAuthLock } from "@/auth/store"
 import { Config } from "@/config/config"
 import { Env } from "../../src/env"
 import { Plugin } from "../../src/plugin/index"
@@ -107,6 +108,44 @@ const alphaProviderConfig = {
       },
     },
   },
+}
+
+const authInitialization = testEffect(providerLayer())
+for (const source of ["env", "config", "none"] as const) {
+  authInitialization.instance(
+    `OpenAI initialization with malformed saved auth and ${source} override`,
+    Effect.gen(function* () {
+      const instance = yield* TestInstance
+      yield* setProcessEnv("XDG_DATA_HOME", path.join(instance.directory, "auth-data"))
+      yield* remove("OPENCODE_AUTH_CONTENT")
+      yield* remove("OPENAI_API_KEY")
+      if (source === "env") yield* set("OPENAI_API_KEY", "explicit-env-key")
+      yield* Effect.promise(() => withAuthLock((store) => store.write({ openai: null, [LEGACY_IMPORTED]: ["openai"] })))
+      const result = yield* Effect.exit(list)
+      if (source === "none") {
+        expect(Exit.isFailure(result)).toBe(true)
+        if (Exit.isFailure(result)) expect(Cause.pretty(result.cause)).toContain("Invalid credential")
+        return
+      }
+      expect(Exit.isSuccess(result)).toBe(true)
+      if (Exit.isSuccess(result)) {
+        const provider = result.value[ProviderV2.ID.openai]
+        expect(provider).toBeDefined()
+        expect(provider.options.apiKey).toBe(`explicit-${source}-key`)
+        expect(provider.models["gpt-4o"]).toBeDefined()
+      }
+      const auth = yield* Auth.Service
+      expect(Exit.isFailure(yield* Effect.exit(auth.get("openai")))).toBe(true)
+    }),
+    {
+      config: {
+        enabled_providers: ["openai"],
+        ...(source === "config" && {
+          provider: { openai: { options: { apiKey: "explicit-config-key" } } },
+        }),
+      },
+    },
+  )
 }
 
 it.instance("provider loaded from env variable", () =>

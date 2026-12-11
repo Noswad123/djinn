@@ -80,6 +80,21 @@ fn execute_with_timeout(
     success: bool,
     seconds: Option<u64>,
 ) -> Value {
+    execute_with_stderr(command, request, success, seconds, "")
+}
+
+fn execute_migrating(command: &mut Command, request: Value, success: bool) -> Value {
+    execute_with_stderr(command, request, success, Some(3),
+        "Imported legacy provider credentials into the Djinn auth store; legacy data was not modified\n")
+}
+
+fn execute_with_stderr(
+    command: &mut Command,
+    request: Value,
+    success: bool,
+    seconds: Option<u64>,
+    expected_stderr: &str,
+) -> Value {
     command.args(["execute", "--request", "-", "--json"]);
     if let Some(seconds) = seconds {
         command.args(["--timeout-seconds", &seconds.to_string()]);
@@ -106,8 +121,9 @@ fn execute_with_timeout(
         std::thread::sleep(Duration::from_millis(5));
     }
     let output = child.wait_with_output().unwrap();
-    assert!(
-        output.stderr.is_empty(),
+    assert_eq!(
+        output.stderr.as_slice(),
+        expected_stderr.as_bytes(),
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
@@ -224,6 +240,37 @@ fn assert_success(value: Value, model: &str) {
 }
 
 #[test]
+fn unset_and_empty_data_home_use_the_default_djinn_store() {
+    for empty in [false, true] {
+        let fixture = Fixture::new();
+        fs::create_dir_all(fixture.0.join("home/.local/share/djinn")).unwrap();
+        fixture.write(
+            "home/.local/share/djinn/auth.json",
+            oauth_store(4_000_000_000_000),
+        );
+        let (listener, endpoint) = listener();
+        let server = codex_server(listener, "fixture-old-access");
+        let mut command = fixture.command();
+        if empty {
+            command.env("XDG_DATA_HOME", "");
+        } else {
+            command.env_remove("XDG_DATA_HOME");
+        }
+        command.env("DJINN_CODEX_API_ENDPOINT", format!("{endpoint}/codex"));
+        assert_success(
+            execute(&mut command, request(Some("openai/configured-codex")), true),
+            "actual-codex",
+        );
+        server.join().unwrap();
+        assert!(fixture
+            .0
+            .join("home/.local/share/djinn/auth.json.lock")
+            .exists());
+        assert!(!fixture.0.join("cwd/djinn").exists());
+    }
+}
+
+#[test]
 fn public_help_and_argument_validation() {
     let fixture = Fixture::new();
     let help = fixture.command().arg("--help").output().unwrap();
@@ -337,6 +384,66 @@ fn request_deadline_and_explicit_cli_override_reach_model() {
         }
         server.join().unwrap();
     }
+}
+
+#[test]
+fn rejection_recovery_deadline_does_not_redispatch_or_claim_unknown_model_output() {
+    let fixture = Fixture::new();
+    fixture.write("data/djinn/auth.json", oauth_store(i64::MAX));
+    let (model_listener, model_endpoint) = listener();
+    let model = std::thread::spawn(move || {
+        let (mut stream, _, _) = accept(&model_listener);
+        let body = json!({"error":{"code":"token_expired"}}).to_string();
+        write!(stream, "HTTP/1.1 401 Unauthorized\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+        model_listener
+    });
+    let (token_listener, token_endpoint) = listener();
+    let refresh = std::thread::spawn(move || {
+        let (mut stream, _, _) = accept(&token_listener);
+        std::thread::sleep(Duration::from_millis(1400));
+        let body =
+            json!({"access_token":"late-access","refresh_token":"late-refresh","expires_in":3600})
+                .to_string();
+        let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+        token_listener
+    });
+    let value = execute_timeout(
+        fixture
+            .command()
+            .env(
+                "DJINN_CODEX_API_ENDPOINT",
+                format!("{model_endpoint}/codex"),
+            )
+            .env(
+                "DJINN_OPENAI_OAUTH_TOKEN_URL",
+                format!("{token_endpoint}/token"),
+            ),
+        request(Some("openai/configured-codex")),
+        false,
+        1,
+    );
+    assert_eq!(value["errorKind"], "configuration");
+    assert!(value["error"]
+        .as_str()
+        .unwrap()
+        .contains("timed out before model dispatch"));
+    let model_listener = model.join().unwrap();
+    let token_listener = refresh.join().unwrap();
+    assert!(
+        matches!(model_listener.accept(), Err(e) if e.kind() == std::io::ErrorKind::WouldBlock)
+    );
+    assert!(
+        matches!(token_listener.accept(), Err(e) if e.kind() == std::io::ErrorKind::WouldBlock)
+    );
+    let mut stored: Value =
+        serde_json::from_slice(&fs::read(fixture.0.join("data/djinn/auth.json")).unwrap()).unwrap();
+    assert!(stored
+        .as_object_mut()
+        .unwrap()
+        .remove("_djinn_openai_refresh_inflight_sha256")
+        .unwrap()
+        .is_string());
+    assert_eq!(stored, oauth_store(i64::MAX));
 }
 
 #[test]
@@ -591,9 +698,24 @@ fn global_native_profile_and_stored_key_with_explicit_model_override() {
             "actual-model",
         );
         server.join().unwrap();
+        let directory = fixture.0.join("data/djinn");
+        let mut entries: Vec<_> = fs::read_dir(&directory)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        entries.sort();
         assert_eq!(
-            fs::read_dir(fixture.0.join("data/djinn")).unwrap().count(),
-            1
+            entries,
+            vec![
+                std::ffi::OsString::from("auth.json"),
+                std::ffi::OsString::from("auth.json.lock")
+            ]
+        );
+        let auth: Value =
+            serde_json::from_slice(&fs::read(directory.join("auth.json")).unwrap()).unwrap();
+        assert_eq!(
+            auth,
+            json!({"openai":{"type":"api","key":"fixture-native-key"}})
         );
     }
 }
@@ -661,7 +783,7 @@ fn global_opencode_default_agent_and_active_oauth_use_codex_sse() {
     let (listener, endpoint) = listener();
     let server = codex_server(listener, "fixture-old-access");
     assert_success(
-        execute(
+        execute_migrating(
             fixture
                 .command()
                 .env("DJINN_CODEX_API_ENDPOINT", format!("{endpoint}/codex")),
@@ -683,7 +805,7 @@ fn global_opencode_default_agent_and_active_oauth_use_codex_sse() {
     );
     assert_eq!(
         fs::read_dir(fixture.0.join("data/djinn")).unwrap().count(),
-        0
+        2
     );
 }
 
@@ -768,7 +890,7 @@ fn oauth_without_configured_model_is_actionable_and_never_dispatched() {
     let fixture = Fixture::new();
     fixture.write("data/opencode/auth.json", oauth_store(i64::MAX));
     let (listener, endpoint) = listener();
-    let value = execute(
+    let value = execute_migrating(
         fixture
             .command()
             .env("DJINN_CODEX_API_ENDPOINT", &endpoint)
@@ -784,6 +906,42 @@ fn oauth_without_configured_model_is_actionable_and_never_dispatched() {
     assert!(!value.to_string().contains("fixture-old-access"));
     assert!(!value.to_string().contains("fixture-refresh-secret"));
     assert!(matches!(listener.accept(), Err(e) if e.kind() == std::io::ErrorKind::WouldBlock));
+}
+
+#[test]
+fn blank_inline_auth_override_fails_closed_without_reading_stores() {
+    for content in ["", " ", "\n\t"] {
+        let fixture = Fixture::new();
+        fixture.write(
+            "data/djinn/auth.json",
+            json!({"openai":{"type":"api","key":"canonical"}}),
+        );
+        fixture.write("data/opencode/auth.json", oauth_store(i64::MAX));
+        let canonical = fixture.0.join("data/djinn/auth.json");
+        let legacy = fixture.0.join("data/opencode/auth.json");
+        let original_canonical = fs::read(&canonical).unwrap();
+        let original_legacy = fs::read(&legacy).unwrap();
+        let (listener, endpoint) = listener();
+        let value = execute(
+            fixture
+                .command()
+                .env("OPENCODE_AUTH_CONTENT", content)
+                .env("OPENAI_BASE_URL", &endpoint)
+                .env("DJINN_CODEX_API_ENDPOINT", &endpoint)
+                .env("DJINN_OPENAI_OAUTH_TOKEN_URL", &endpoint),
+            request(Some("openai/configured-codex")),
+            false,
+        );
+        assert_eq!(value["status"], "failed");
+        assert_eq!(value["errorKind"], "configuration");
+        assert!(matches!(listener.accept(), Err(e) if e.kind() == std::io::ErrorKind::WouldBlock));
+        assert_eq!(fs::read(&canonical).unwrap(), original_canonical);
+        assert_eq!(fs::read(&legacy).unwrap(), original_legacy);
+        assert_eq!(
+            fs::read_dir(canonical.parent().unwrap()).unwrap().count(),
+            1
+        );
+    }
 }
 
 #[test]
@@ -880,25 +1038,41 @@ fn auth_deadline_keeps_native_refresh_marker_and_blocks_replay_without_dispatch(
 }
 
 #[test]
-fn expired_external_oauth_is_refused_without_network_or_store_changes() {
+fn expired_legacy_oauth_imports_and_refreshes_canonical_without_modifying_legacy() {
     let fixture = Fixture::new();
     fixture.write("data/opencode/auth.json", oauth_store(1));
     let source = fixture.0.join("data/opencode/auth.json");
     let original = fs::read(&source).unwrap();
-    let (listener, endpoint) = listener();
-    let value = execute(
+    let (token_listener, token_endpoint) = listener();
+    let refresh = std::thread::spawn(move || {
+        let (stream, headers, body) = accept(&token_listener);
+        assert!(headers.starts_with("POST /token "));
+        assert!(body.contains("refresh_token=fixture-refresh-secret"));
+        respond(stream, &json!({"access_token":"fixture-new-access", "refresh_token":"fixture-rotated-refresh", "expires_in":3600}).to_string(), "application/json");
+        token_listener
+    });
+    let (model_listener, model_endpoint) = listener();
+    let model = codex_server(model_listener, "fixture-new-access");
+    let value = execute_migrating(
         fixture
             .command()
-            .env("DJINN_OPENAI_OAUTH_TOKEN_URL", format!("{endpoint}/token"))
-            .env("DJINN_CODEX_API_ENDPOINT", format!("{endpoint}/codex")),
+            .env(
+                "DJINN_OPENAI_OAUTH_TOKEN_URL",
+                format!("{token_endpoint}/token"),
+            )
+            .env(
+                "DJINN_CODEX_API_ENDPOINT",
+                format!("{model_endpoint}/codex"),
+            ),
         request(Some("openai/configured-codex")),
-        false,
+        true,
     );
-    assert_eq!(value["status"], "failed");
-    assert_eq!(value["errorKind"], "configuration");
-    assert_eq!(value["error"], "external OpenCode OAuth is expired; reauthenticate with djinn auth login or refresh via owning harness");
-    assert!(!value.to_string().contains("fixture-"));
-    assert!(matches!(listener.accept(), Err(e) if e.kind() == std::io::ErrorKind::WouldBlock));
+    assert_success(value, "actual-codex");
+    let token_listener = refresh.join().unwrap();
+    model.join().unwrap();
+    assert!(
+        matches!(token_listener.accept(), Err(e) if e.kind() == std::io::ErrorKind::WouldBlock)
+    );
     assert_eq!(fs::read(source).unwrap(), original);
     assert_eq!(
         fs::read_dir(fixture.0.join("data/opencode"))
@@ -908,8 +1082,17 @@ fn expired_external_oauth_is_refused_without_network_or_store_changes() {
     );
     assert_eq!(
         fs::read_dir(fixture.0.join("data/djinn")).unwrap().count(),
-        0
+        2
     );
+    let canonical: Value =
+        serde_json::from_slice(&fs::read(fixture.0.join("data/djinn/auth.json")).unwrap()).unwrap();
+    assert_eq!(canonical["openai"]["access"], "fixture-new-access");
+    assert_eq!(canonical["openai"]["refresh"], "fixture-rotated-refresh");
+    assert_eq!(
+        canonical["_djinn_auth_legacy_imported"],
+        json!(["openai", "other"])
+    );
+    assert_eq!(canonical["other"], oauth_store(1)["other"]);
 }
 
 #[test]
@@ -962,7 +1145,7 @@ fn stored_opencode_copilot_oauth_exchanges_refresh_identity_then_calls_model() {
         model_listener
     });
     assert_success(
-        execute(
+        execute_migrating(
             fixture
                 .command()
                 .env(
@@ -998,6 +1181,16 @@ fn stored_opencode_copilot_oauth_exchanges_refresh_identity_then_calls_model() {
     );
     assert_eq!(
         fs::read_dir(fixture.0.join("data/djinn")).unwrap().count(),
-        0
+        2
+    );
+    let canonical: Value =
+        serde_json::from_slice(&fs::read(fixture.0.join("data/djinn/auth.json")).unwrap()).unwrap();
+    assert_eq!(
+        canonical["github-copilot"]["refresh"],
+        "fixture-github-oauth"
+    );
+    assert_eq!(
+        canonical["_djinn_auth_legacy_imported"],
+        json!(["github-copilot"])
     );
 }

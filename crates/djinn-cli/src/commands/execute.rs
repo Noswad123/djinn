@@ -220,7 +220,13 @@ async fn execute_with_client(
         // The bounded execution transports construct safe diagnostics (status,
         // limits and protocol checks), never raw bodies or credential values.
         // Retain these details so configured-provider failures are actionable.
-        if error.is::<ExecutionIndeterminate>() {
+        if error.is::<crate::auth::execution::ExecutionDeadlineExceeded>() {
+            if error.is::<ExecutionIndeterminate>() {
+                error
+            } else {
+                anyhow::Error::new(ConfigurationFailure(error.to_string()))
+            }
+        } else if error.is::<ExecutionIndeterminate>() {
             error.context("model execution failed; remote outcome is unknown")
         } else {
             let safe: String = error

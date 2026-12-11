@@ -3,12 +3,11 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use anyhow::{bail, Context, Result};
-use djinn_agent::{CopilotClient, ModelClient, ModelMessage, ModelRequest, ModelRole};
+use djinn_agent::{ModelClient, ModelMessage, ModelRequest, ModelRole};
 use serde::Serialize;
 
 use crate::agent::roles::resolve_agent_role_selection_from_config;
 use crate::agent::workspace::{load_djinn_config_for_workspace, resolve_agent_workspace};
-use crate::auth::copilot::resolve_copilot_token;
 use crate::cli_args::SessionRunArgs;
 use crate::model::completion::resolve_openai_client;
 use crate::model::resolution::{is_copilot_model, resolve_agent_model_from_config};
@@ -323,11 +322,9 @@ fn complete_promotion_candidate_model(
         },
     ];
     let client: Box<dyn ModelClient> = if is_copilot_model(&model) {
-        let token = resolve_copilot_token(api_key)?;
-        let endpoint = base_url
-            .or_else(|| env::var("GITHUB_COPILOT_CHAT_COMPLETIONS_URL").ok())
-            .unwrap_or_else(|| "https://api.githubcopilot.com/chat/completions".to_string());
-        Box::new(CopilotClient::with_endpoint(token, endpoint))
+        Box::new(crate::auth::execution::live_copilot_client(
+            api_key, base_url,
+        )?)
     } else {
         Box::new(resolve_openai_client(api_key, base_url)?)
     };

@@ -1382,6 +1382,11 @@ const layer = Layer.effect(
         const configProviders = Object.entries(cfg.provider ?? {})
         const disabled = new Set(cfg.disabled_providers ?? [])
         const enabled = cfg.enabled_providers ? new Set(cfg.enabled_providers) : null
+        const envs = yield* env.all()
+        const openaiKey =
+          cfg.provider?.openai?.options?.apiKey ??
+          database.openai?.options.apiKey ??
+          (cfg.provider?.openai?.env ?? database.openai?.env ?? []).map((key) => envs[key]).find(Boolean)
 
         function isProviderAllowed(providerID: ProviderV2.ID): boolean {
           if (enabled && !enabled.has(providerID)) return false
@@ -1399,7 +1404,10 @@ const layer = Layer.effect(
 
           const provider = database[providerID]
           if (!provider) continue
-          const pluginAuth = yield* auth.get(providerID).pipe(Effect.orDie)
+          const pluginAuth =
+            providerID === "openai" && openaiKey !== undefined
+              ? { type: "api" as const, key: openaiKey }
+              : yield* auth.get(providerID).pipe(Effect.orDie)
 
           provider.models = yield* Effect.promise(async () => {
             const next = await models(toPublicInfo(provider), { auth: pluginAuth })
@@ -1515,7 +1523,6 @@ const layer = Layer.effect(
         }
 
         // load env
-        const envs = yield* env.all()
         for (const [id, provider] of Object.entries(database)) {
           const providerID = ProviderV2.ID.make(id)
           if (disabled.has(providerID)) continue
@@ -1546,14 +1553,28 @@ const layer = Layer.effect(
           const providerID = ProviderV2.ID.make(plugin.auth.provider)
           if (disabled.has(providerID)) continue
 
-          const stored = yield* auth.get(providerID).pipe(Effect.orDie)
+          const override =
+            providerID === "openai" && openaiKey !== undefined ? { type: "api" as const, key: openaiKey } : undefined
+          const stored = override ?? (yield* auth.get(providerID).pipe(Effect.orDie))
           if (!stored) continue
           if (!plugin.auth.loader) continue
 
           const options = yield* Effect.promise(() =>
             plugin.auth!.loader!(
-              () => bridge.promise(auth.get(providerID).pipe(Effect.orDie)) as any,
-              toPublicInfo(database[plugin.auth!.provider]),
+              () =>
+                override ? Promise.resolve(override) : (bridge.promise(auth.get(providerID).pipe(Effect.orDie)) as any),
+              toPublicInfo(
+                providerID === "openai"
+                  ? {
+                      ...database[providerID],
+                      options: {
+                        ...database[providerID].options,
+                        // Tell the live auth loader when an explicit key takes precedence over saved credentials.
+                        apiKey: openaiKey,
+                      },
+                    }
+                  : database[plugin.auth!.provider],
+              ),
             ),
           )
           const opts = options ?? {}

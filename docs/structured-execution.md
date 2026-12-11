@@ -138,9 +138,10 @@ Supported routes remain narrower than interactive Djinn:
 - `copilot/` and `github-copilot/` model prefixes select Copilot chat completions.
   Direct tokens are tried in order: `DJINN_COPILOT_TOKEN`, `GITHUB_COPILOT_TOKEN`,
   `COPILOT_TOKEN`. Otherwise, OAuth comes from `DJINN_COPILOT_OAUTH_TOKEN`, then
-  `GITHUB_COPILOT_OAUTH_TOKEN`, Djinn's auth store, inline `OPENCODE_AUTH_CONTENT`,
-  OpenCode's auth store, local `github-copilot/hosts.json` / `apps.json`, then
-  noninteractive `gh auth token`. Stored/inline entries support `github-copilot`
+  `GITHUB_COPILOT_OAUTH_TOKEN`, then the store view described below. If no entry or
+  migration tombstone exists and no inline override is set, local
+  `github-copilot/hosts.json` / `apps.json`, then noninteractive `gh auth token`
+  can seed a one-way canonical import. Stored/inline entries support `github-copilot`
   (preferred) and `copilot`: `type: "api"` uses `key` directly; `type: "oauth"`
   uses `refresh` as the GitHub OAuth token for Copilot API-token exchange. Copilot
   OAuth entries with `expires: 0` are supported; OpenAI expiry rules do not apply.
@@ -148,33 +149,98 @@ Supported routes remain narrower than interactive Djinn:
   completions; OAuth uses the Codex Responses endpoint. Native `openai/` prefix
   normalization is preserved. Other provider prefixes are rejected.
 
-OpenAI credential precedence is `OPENAI_API_KEY`, global native
-`providers.openai.auth`, Djinn's auth store, inline `OPENCODE_AUTH_CONTENT`, then
-OpenCode's auth store. Native auth accepts `env:NAME` or a literal API key; `auto`
-continues store discovery. An unset/empty named variable errors, and legacy
-`opencode:` auth specifications require migration to an `env:` reference.
+### Authentication overview
 
-Current stored or inline OpenAI OAuth is usable, including active external
-OpenCode auth. Only expired Djinn-owned OAuth can auto-refresh. Expired external
-OpenCode auth is refused: reauthenticate with `djinn auth login` or refresh via
-the owning harness. Djinn never rotates or copies external OAuth credentials.
-Expired inline OAuth also cannot refresh; reauthenticate separately.
+All native and embedded UI persistent provider credentials use
+`${XDG_DATA_HOME:-$HOME/.local/share}/djinn/auth.json`. This does not relocate UI
+sessions, databases, or caches; MCP authentication is outside this contract.
+Structured execution still supports only the routes above, even though the shared
+store supports other UI providers.
 
-Native Rust headless and interactive refresh/login writers share the same auth
-store lock. Bounded refresh atomically updates the private Djinn store, preserving
-other providers and refusing a concurrently replaced OpenAI credential. Before
-refresh dispatch it durably records a SHA-256 refresh-token hash under
-`_djinn_openai_refresh_inflight_sha256`. Cancellation or provider error leaves the
-marker, blocking replay of a possibly consumed refresh token. It is cleared only
-after credentials are durably committed or a separate explicit login commits new
-credentials. Reauthenticate or reconcile an uncertain refresh; do not blindly
-delete the marker or lockfile to retry. Even failed calls can modify the native
-auth store with a marker and leave an owner-only lockfile. Global access is not
-entirely read-only; app config, sessions, and transcripts are never written.
+### API / interfaces
 
-There is no automatic login, browser, UI, session creation/resumption, tool use,
-provider retry, or backend fallback. Missing/invalid supported auth fails explicitly;
-valid supported stored auth does not require an extra API key.
+- Native OpenAI precedence: explicit `--api-key` where supported, `OPENAI_API_KEY`,
+  native `providers.openai.auth`, then the store view. `execute` has no API-key
+  flag and uses only global native config. Native auth accepts `env:NAME` or a
+  literal key; `auto` continues discovery. An unset/empty named variable errors;
+  legacy `opencode:` specifications require migration to `env:`.
+- UI OpenAI is not the same ordering: provider `options.apiKey` takes precedence
+  over provider environment keys (such as `OPENAI_API_KEY`), which override saved
+  auth through the OpenAI loader. Per-model SDK key/authorization overrides retain
+  their own endpoint/transport. Other UI provider plugins have provider-specific
+  resolution; there is no universal native/UI precedence chain.
+- The store view is explicit `OPENCODE_AUTH_CONTENT` when set, otherwise the
+  canonical file with one-way legacy import. Inline content replaces the entire
+  view, even when the requested provider is absent; invalid JSON/requested-provider
+  credentials fail closed, not through to disk. It is never imported or persisted,
+  and inline OAuth cannot refresh. Higher-priority explicit keys still apply.
+  Login still saves canonical credentials and warns about masking overrides.
+- Shared JSON shapes: provider IDs map to `{"type":"api","key":"…"}` (optional
+  string-valued `metadata`), `{"type":"oauth","access":"…","refresh":"…","expires":0}`
+  (nonnegative integer Unix milliseconds, optional `accountId`/`enterpriseUrl`), or
+  `{"type":"wellknown","key":"…","token":"…"}`. OpenAI requires usable tokens;
+  Copilot OAuth uses `refresh` for GitHub token exchange and permits `expires: 0`.
+  Top-level `_djinn_auth_legacy_imported` is an array of provider IDs recording
+  completed import/explicit mutation, including removal tombstones, not credentials.
+
+### Data flow
+
+Canonical reads can import validated, missing provider entries from the legacy
+OpenCode auth file under the same XDG data root. Djinn wins conflicts regardless
+of mtime; invalid legacy entries are not copied. `copilot` and `github-copilot`
+are one family (canonical `github-copilot`, preferred over aliases). Migration
+metadata prevents removed/replaced credentials from being resurrected. There is
+no fallback to legacy credentials after canonical auth fails and no dual write.
+Standalone OpenCode's file is untouched; rotating an imported refresh token in
+Djinn may require an independent OpenCode login later.
+
+Native and UI writers share Unix `flock` on the stable `auth.json.lock` inode,
+with a 25-second acquisition timeout. The store-wide lock covers re-read, the
+whole refresh exchange, and commit, as well as login/import/removal writes.
+Files are bounded to 1 MiB; private writes use `0600` files in a `0700` directory,
+atomic replacement, file fsync and directory fsync. Credential/lock file symlinks
+are rejected. Do not unlink the lockfile.
+
+OpenAI OAuth refresh uses a 30-second expiry skew and a 20-second network timeout.
+Before dispatch, writers durably save the refresh token's SHA-256 hash in
+`_djinn_openai_refresh_inflight_sha256`. An ambiguous exchange/cancellation leaves
+that marker blocking reuse of the possibly consumed token. A durably committed
+new token supersedes the old marker; explicit login recovers an uncertain token.
+Do not delete the marker to force replay. Failed calls can therefore write auth
+metadata even though `execute` never writes app config, sessions, or transcripts.
+
+### Edge cases
+
+Existing native clients and the UI OpenAI loader resolve saved credentials on each
+model request, including later turns. On an HTTP 401 with an explicit supported
+expiry/invalidation code (for example `token_expired`), they re-read under lock,
+use a newer credential or coordinate refresh, and retry at most once before
+streaming output/tool execution. Generic 401/403, quota, permission, entitlement,
+and proxy errors do not trigger this recovery; partially delivered streams are
+never replayed. UI non-replayable request bodies are not retried.
+
+UI provider/model discovery remains initialization-time: changed available models
+or a newly added provider require UI reload/restart, unlike credential replacement
+for an already initialized OpenAI client. Existing old installed binaries must
+first be upgraded; see [runtime installation](../RUNTIME_INSTALLATION.md#authentication-updates).
+`djinn auth status` is not implemented. There is no automatic login, browser, UI,
+session creation/resumption, tool use, general provider retry, or backend fallback
+in `execute`. Missing/invalid supported auth fails explicitly; valid stored auth
+does not require an extra API key.
+
+### Example usage
+
+Run `djinn auth login` separately to save a login, then run
+`djinn execute --request request.json --json`. Remove intentional masking overrides
+if the saved login should be used; do not copy auth files between applications.
+
+### Related files
+
+- Native contract/import: `crates/djinn-cli/src/auth/{store,execution,openai}.rs`.
+- Native request caller: `crates/djinn-cli/src/model/completion.rs`.
+- UI contract: `clients/djinn-ui/packages/opencode/src/auth/{index,store}.ts`.
+- UI resolution/refresh: `clients/djinn-ui/packages/opencode/src/provider/provider.ts`
+  and `src/plugin/openai/{codex,codex-auth}.ts` within that package.
 
 Endpoint overrides are trusted operator configuration and receive the selected
 credential: `DJINN_CODEX_API_ENDPOINT`, `DJINN_OPENAI_OAUTH_TOKEN_URL`,
@@ -218,7 +284,8 @@ feature is assumed: the schema is supplied in a system message and validated loc
   Runtime shutdown does not wait for outstanding blocking work such as DNS: it
   is detached before the protocol document is written. Deadline expiry cancels
   local async waiting, not remote execution or already-started blocking tasks.
-- No model repair, automatic retry, tool round, redirect, or fallback is allowed.
+- No model repair, general automatic retry, tool round, redirect, or fallback is
+  allowed; the single pre-output explicit OAuth-expiry recovery above is the exception.
 - Tool calls, legacy function calls, refusals, missing/multiple choices, truncated
   or incomplete completions, invalid JSON (including Markdown fences), and
   schema-invalid output fail without exposing raw text.

@@ -31,6 +31,24 @@ Source installs default to `~/.local/libexec/arcana-dev/djinn/bin`. Set
 prepared bundle with their normal `arcana source use` workflow; installation and
 repair do not silently change that selection.
 
+## Authentication updates
+
+Source authentication changes require rebuilding/reinstalling **both** `djinn`
+and its companion UI through the selected bundle installation source above.
+Updating source or only one executable does not upgrade the installed pair.
+Restart an already-running old UI once after installation; it cannot acquire the
+new auth implementation through credential reload. Compatibility probes alone
+do not establish auth behavior or live-provider acceptance.
+
+With the updated pair, existing native clients and initialized UI OpenAI clients
+read changed saved credentials on their next model request. UI provider/model
+discovery is still initialization-time: reload/restart the UI for newly available
+models or a newly added provider. See the [shared auth contract](docs/structured-execution.md#authentication-overview)
+for the canonical path, override masking, and refresh recovery boundaries.
+This is deployment guidance, not a claim that an installed bundle was updated or
+that live-provider acceptance passed. Automated fixture/loopback tests do not
+replace checking the selected installed pair.
+
 ## Detect and repair
 
 ```sh

@@ -43,7 +43,7 @@ Runtime behavior should read Djinn native config, not OpenCode config directly.
 | agent `model` | profile model | yes | likely | likely | yes | Requested Djinn profile can select the matching OpenCode agent model. |
 | OpenCode provider model ids | provider-qualified model ids | partial | likely | likely | yes | Djinn keeps provider prefixes such as `openai/` or `copilot/` meaningful. |
 | `providers.openai.apiKey` | OpenAI API key source | yes | no by default | no | secret reference only | Djinn may reuse the key locally, but should not export raw secrets. |
-| OpenCode auth file | provider credentials | yes | no by default | no | secret reference only | Djinn reads `~/.local/share/opencode/auth.json` for OpenAI auth. |
+| OpenCode auth file | canonical Djinn provider credentials | one-way, validated per-provider import | no | no | secret reference only | Native and UI use `${XDG_DATA_HOME:-$HOME/.local/share}/djinn/auth.json`; missing entries import from legacy OpenCode auth, Djinn wins conflicts, and family tombstones prevent resurrection. Standalone OpenCode is untouched; imported rotating refresh tokens may require its own later login. See [auth contract](./structured-execution.md#authentication-overview) for schema, overrides, locking, and reload limits. |
 | OpenAI OAuth auth state | OpenAI OAuth credential | yes | no by default | no | secret reference only | Used for OpenCode-compatible ChatGPT/Codex endpoint behavior. |
 | `permission` object | permission policy | partial | likely | unknown | yes | Older shape. Djinn maps read/write/bash-like actions to local policy. |
 | `permissions` array | permission policy | partial | likely | unknown | yes | Newer shape. Supports allow/ask/deny effects where they map cleanly. |

@@ -3,21 +3,21 @@ use std::env;
 use std::fs;
 use std::io::{self, IsTerminal, Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::path::{Path, PathBuf};
+#[cfg(test)]
+use std::path::Path;
+use std::path::PathBuf;
 use std::process::{Command as ProcessCommand, Stdio};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{bail, Context, Result};
 use base64::Engine;
-use djinn_agent::{OpenAiAuth, OpenAiOAuth};
 use serde::Deserialize;
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 
 use crate::cli_args::{AuthArgs, AuthCommand, AuthLoginArgs, AuthProvider, OpenAiLoginMethod};
 use crate::config::native::effective_djinn_config;
-use crate::model::resolution::opencode_model_config_paths;
 
 #[allow(dead_code)]
 pub(crate) const OPENCODE_OPENAI_OAUTH_CLIENT_ID: &str = "app_EMoamEEZ73f0CkXaXp7hrann";
@@ -58,88 +58,7 @@ pub(crate) struct OpenCodeOpenAiTokenResponse {
     expires_in: Option<i64>,
 }
 
-pub(crate) fn resolve_openai_auth(explicit: Option<String>) -> Result<OpenAiAuth> {
-    if let Some(api_key) = explicit
-        .map(|api_key| api_key.trim().to_string())
-        .filter(|api_key| !api_key.is_empty())
-    {
-        return Ok(OpenAiAuth::ApiKey(api_key));
-    }
-    if let Ok(api_key) = env::var("OPENAI_API_KEY") {
-        let api_key = api_key.trim().to_string();
-        if !api_key.is_empty() {
-            return Ok(OpenAiAuth::ApiKey(api_key));
-        }
-    }
-    if let Some(auth) = djinn_config_openai_auth()? {
-        return Ok(auth);
-    }
-    if let Some(auth) = djinn_auth_openai_auth()? {
-        return Ok(auth);
-    }
-    if let Some(auth) = opencode_auth_openai_auth()? {
-        return Ok(auth);
-    }
-    Err(anyhow::anyhow!(
-        "OpenAI auth is required; use / then `Add credential…`, run `djinn auth login`, pass --api-key, set OPENAI_API_KEY, or configure providers.openai.auth in Djinn config"
-    ))
-}
-
-fn djinn_config_openai_auth() -> Result<Option<OpenAiAuth>> {
-    let config = effective_djinn_config()?;
-    let Some(provider) = config.providers.get("openai") else {
-        return Ok(None);
-    };
-    let Some(auth) = provider
-        .auth
-        .as_deref()
-        .map(str::trim)
-        .filter(|auth| !auth.is_empty())
-    else {
-        return Ok(None);
-    };
-    if let Some(name) = auth.strip_prefix("env:") {
-        let name = name.trim();
-        if !name.is_empty() {
-            if let Ok(api_key) = env::var(name) {
-                let api_key = api_key.trim().to_string();
-                if !api_key.is_empty() {
-                    return Ok(Some(OpenAiAuth::ApiKey(api_key)));
-                }
-            }
-        }
-        return Ok(None);
-    }
-    if auth == "auto" {
-        return Ok(None);
-    }
-    if auth.starts_with("opencode:") {
-        bail!(
-            "providers.openai.auth references OpenCode config; run import to migrate to a Djinn-owned env: reference instead"
-        );
-    }
-    Ok(Some(OpenAiAuth::ApiKey(auth.to_string())))
-}
-
-fn djinn_auth_openai_auth() -> Result<Option<OpenAiAuth>> {
-    let path = djinn_auth_path();
-    let Some(content) = super::execution::read_file(&path)? else {
-        return Ok(None);
-    };
-    let Some(auth) = opencode_auth_openai_auth_from_content(&content)
-        .map_err(|_| anyhow::anyhow!("invalid Djinn OpenAI auth fields"))?
-    else {
-        return Ok(None);
-    };
-    opencode_auth_credential_to_openai_auth(auth, Some((&path, &content))).map(Some)
-}
-
-#[allow(dead_code)]
-pub(crate) fn opencode_openai_api_key() -> Result<Option<String>> {
-    let cwd = env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-    opencode_openai_api_key_from_paths(&opencode_model_config_paths(&cwd))
-}
-
+#[cfg(test)]
 pub(crate) fn opencode_openai_api_key_from_paths(paths: &[PathBuf]) -> Result<Option<String>> {
     for path in paths {
         if !path.exists() {
@@ -156,6 +75,7 @@ pub(crate) fn opencode_openai_api_key_from_paths(paths: &[PathBuf]) -> Result<Op
     Ok(None)
 }
 
+#[cfg(test)]
 pub(crate) fn opencode_openai_api_key_from_content(content: &str) -> Result<Option<String>> {
     let value: Value = serde_json::from_str(content)?;
     Ok(value
@@ -167,33 +87,9 @@ pub(crate) fn opencode_openai_api_key_from_content(content: &str) -> Result<Opti
 }
 
 #[allow(dead_code)]
-pub(crate) fn opencode_auth_openai_auth() -> Result<Option<OpenAiAuth>> {
-    if let Ok(content) = env::var("OPENCODE_AUTH_CONTENT") {
-        if content.len() > 1024 * 1024 {
-            bail!("OPENCODE_AUTH_CONTENT exceeds 1 MiB");
-        }
-        if let Some(auth) = opencode_auth_openai_auth_from_content(&content)
-            .map_err(|_| anyhow::anyhow!("invalid OPENCODE_AUTH_CONTENT OpenAI fields"))?
-        {
-            return opencode_auth_credential_to_openai_auth(auth, None).map(Some);
-        }
-    }
-
-    let path = opencode_auth_path();
-    let Some(content) = super::execution::read_file(&path)? else {
-        return Ok(None);
-    };
-    let Some(auth) = opencode_auth_openai_auth_from_content(&content)
-        .map_err(|_| anyhow::anyhow!("invalid OpenCode OpenAI auth fields"))?
-    else {
-        return Ok(None);
-    };
-    opencode_auth_credential_to_openai_auth(auth, Some((&path, &content))).map(Some)
-}
-
-#[allow(dead_code)]
 pub(crate) fn opencode_auth_path() -> PathBuf {
     env::var_os("XDG_DATA_HOME")
+        .filter(|root| !root.is_empty())
         .map(PathBuf::from)
         .unwrap_or_else(|| djinn_core::home_dir().join(".local").join("share"))
         .join("opencode")
@@ -211,29 +107,38 @@ pub(crate) fn opencode_auth_openai_api_key_from_content(content: &str) -> Result
 pub(crate) fn opencode_auth_openai_auth_from_content(
     content: &str,
 ) -> Result<Option<OpenCodeOpenAiAuthCredential>> {
-    let value: Value = serde_json::from_str(content)?;
-    let Some(openai) = value.pointer("/openai").and_then(Value::as_object) else {
+    let value = super::store::parse(content)?;
+    let Some(entry) = super::store::entry(&value, "openai") else {
         return Ok(None);
     };
+    if !super::store::valid(entry) {
+        bail!("invalid OpenAI auth entry");
+    }
+    let openai = entry
+        .as_object()
+        .ok_or_else(|| anyhow::anyhow!("invalid OpenAI auth entry"))?;
     match openai.get("type").and_then(Value::as_str) {
-        Some("api") => Ok(openai
-            .get("key")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|api_key| !api_key.is_empty())
-            .map(ToOwned::to_owned)
-            .map(OpenCodeOpenAiAuthCredential::ApiKey)),
+        Some("api") => Ok(Some(
+            openai
+                .get("key")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|api_key| !api_key.is_empty())
+                .map(ToOwned::to_owned)
+                .map(OpenCodeOpenAiAuthCredential::ApiKey)
+                .ok_or_else(|| anyhow::anyhow!("invalid OpenAI API key entry"))?,
+        )),
         Some("oauth") => {
             let access = openai
                 .get("access")
                 .and_then(Value::as_str)
-                .unwrap_or_default()
+                .ok_or_else(|| anyhow::anyhow!("invalid OpenAI OAuth access field"))?
                 .trim()
                 .to_string();
             let refresh = openai
                 .get("refresh")
                 .and_then(Value::as_str)
-                .unwrap_or_default()
+                .ok_or_else(|| anyhow::anyhow!("invalid OpenAI OAuth refresh field"))?
                 .trim()
                 .to_string();
             if access.is_empty() && refresh.is_empty() {
@@ -242,7 +147,8 @@ pub(crate) fn opencode_auth_openai_auth_from_content(
             let expires = openai
                 .get("expires")
                 .and_then(Value::as_i64)
-                .unwrap_or_default();
+                .filter(|expires| *expires >= 0)
+                .ok_or_else(|| anyhow::anyhow!("invalid OpenAI OAuth expiry field"))?;
             let account_id = openai
                 .get("accountId")
                 .or_else(|| openai.get("account_id"))
@@ -262,52 +168,13 @@ pub(crate) fn opencode_auth_openai_auth_from_content(
         Some(other) => Err(anyhow::anyhow!(
             "unsupported OpenCode OpenAI auth type `{other}`; expected `api` or `oauth`"
         )),
-        None => Ok(None),
-    }
-}
-
-#[allow(dead_code)]
-pub(crate) fn opencode_auth_credential_to_openai_auth(
-    auth: OpenCodeOpenAiAuthCredential,
-    source: Option<(&Path, &str)>,
-) -> Result<OpenAiAuth> {
-    match auth {
-        OpenCodeOpenAiAuthCredential::ApiKey(api_key) => Ok(OpenAiAuth::ApiKey(api_key)),
-        OpenCodeOpenAiAuthCredential::OAuth(oauth) => {
-            let oauth = if oauth_access_token_is_current(&oauth) {
-                oauth
-            } else {
-                let (path, content) = source.ok_or_else(|| {
-                    anyhow::anyhow!(
-                        "OpenCode OpenAI OAuth access token is expired and cannot be refreshed from OPENCODE_AUTH_CONTENT; use the auth file or pass --api-key"
-                    )
-                })?;
-                refresh_opencode_openai_oauth(path, content, &oauth)?
-            };
-            Ok(OpenAiAuth::OAuth(OpenAiOAuth {
-                access: oauth.access,
-                account_id: oauth.account_id,
-                codex_api_endpoint: OPENCODE_OPENAI_CODEX_API_ENDPOINT.to_string(),
-            }))
-        }
+        None => bail!("invalid OpenAI auth type"),
     }
 }
 
 #[allow(dead_code)]
 pub(crate) fn oauth_access_token_is_current(oauth: &OpenCodeOpenAiOAuthCredential) -> bool {
-    !oauth.access.is_empty() && oauth.expires > current_time_millis()
-}
-
-#[allow(dead_code)]
-pub(crate) fn refresh_opencode_openai_oauth(
-    path: &Path,
-    _content: &str,
-    current: &OpenCodeOpenAiOAuthCredential,
-) -> Result<OpenCodeOpenAiOAuthCredential> {
-    if path != djinn_auth_path() {
-        return Err(super::execution::external_refresh_error());
-    }
-    super::execution::refresh_djinn_oauth_blocking(path, current)
+    !oauth.access.is_empty() && oauth.expires > current_time_millis().saturating_add(30_000)
 }
 
 #[cfg(test)]
@@ -577,7 +444,7 @@ fn exchange_openai_browser_authorization_code(
     redirect_uri: &str,
     pkce: &OpenAiPkce,
 ) -> Result<OpenCodeOpenAiTokenResponse> {
-    let response = reqwest::blocking::Client::new()
+    let response = auth_http_client()?
         .post(format!("{OPENCODE_OPENAI_OAUTH_ISSUER}/oauth/token"))
         .header(
             reqwest::header::CONTENT_TYPE,
@@ -597,10 +464,19 @@ fn exchange_openai_browser_authorization_code(
         .text()
         .with_context(|| "reading OpenAI browser token response")?;
     if !status.is_success() {
-        bail!("OpenAI browser token exchange failed ({status}): {text}");
+        bail!("OpenAI browser token exchange failed ({status})");
     }
-    serde_json::from_str(&text)
-        .with_context(|| format!("parsing OpenAI browser token response: {text}"))
+    serde_json::from_str(&text).with_context(|| "parsing OpenAI browser token response")
+}
+
+fn auth_http_client() -> Result<reqwest::blocking::Client> {
+    reqwest::blocking::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .retry(reqwest::retry::never())
+        .connect_timeout(Duration::from_secs(5))
+        .timeout(Duration::from_secs(20))
+        .build()
+        .with_context(|| "initializing auth HTTP client")
 }
 
 fn generate_openai_pkce() -> Result<OpenAiPkce> {
@@ -795,7 +671,7 @@ pub(crate) fn run_djinn_openai_device_login() -> Result<()> {
 }
 
 fn request_openai_device_auth_user_code() -> Result<OpenAiDeviceAuthUserCodeResponse> {
-    let response = reqwest::blocking::Client::new()
+    let response = auth_http_client()?
         .post(format!(
             "{OPENCODE_OPENAI_OAUTH_ISSUER}/api/accounts/deviceauth/usercode"
         ))
@@ -811,10 +687,9 @@ fn request_openai_device_auth_user_code() -> Result<OpenAiDeviceAuthUserCodeResp
         .text()
         .with_context(|| "reading OpenAI device authorization response")?;
     if !status.is_success() {
-        bail!("OpenAI device authorization failed ({status}): {text}");
+        bail!("OpenAI device authorization failed ({status})");
     }
-    serde_json::from_str(&text)
-        .with_context(|| format!("parsing OpenAI device authorization response: {text}"))
+    serde_json::from_str(&text).with_context(|| "parsing OpenAI device authorization response")
 }
 
 fn poll_openai_device_auth_token(
@@ -827,7 +702,7 @@ fn poll_openai_device_auth_token(
         if started.elapsed().unwrap_or_default() > timeout {
             bail!("OpenAI device authorization timed out");
         }
-        let response = reqwest::blocking::Client::new()
+        let response = auth_http_client()?
             .post(format!(
                 "{OPENCODE_OPENAI_OAUTH_ISSUER}/api/accounts/deviceauth/token"
             ))
@@ -844,12 +719,11 @@ fn poll_openai_device_auth_token(
             .text()
             .with_context(|| "reading OpenAI device authorization poll response")?;
         if status.is_success() {
-            return serde_json::from_str(&text).with_context(|| {
-                format!("parsing OpenAI device authorization poll response: {text}")
-            });
+            return serde_json::from_str(&text)
+                .with_context(|| "parsing OpenAI device authorization poll response");
         }
         if status.as_u16() != 403 && status.as_u16() != 404 {
-            bail!("OpenAI device authorization failed ({status}): {text}");
+            bail!("OpenAI device authorization failed ({status})");
         }
         print!(".");
         let _ = io::stdout().flush();
@@ -860,7 +734,7 @@ fn poll_openai_device_auth_token(
 fn exchange_openai_device_authorization_code(
     auth: &OpenAiDeviceAuthTokenResponse,
 ) -> Result<OpenCodeOpenAiTokenResponse> {
-    let response = reqwest::blocking::Client::new()
+    let response = auth_http_client()?
         .post(format!("{OPENCODE_OPENAI_OAUTH_ISSUER}/oauth/token"))
         .header(
             reqwest::header::CONTENT_TYPE,
@@ -883,10 +757,9 @@ fn exchange_openai_device_authorization_code(
         .text()
         .with_context(|| "reading OpenAI device token response")?;
     if !status.is_success() {
-        bail!("OpenAI device token exchange failed ({status}): {text}");
+        bail!("OpenAI device token exchange failed ({status})");
     }
-    serde_json::from_str(&text)
-        .with_context(|| format!("parsing OpenAI device token response: {text}"))
+    serde_json::from_str(&text).with_context(|| "parsing OpenAI device token response")
 }
 
 fn write_djinn_openai_oauth(oauth: &OpenCodeOpenAiOAuthCredential) -> Result<()> {
@@ -916,7 +789,26 @@ fn write_djinn_openai_api_key(api_key: &str) -> Result<()> {
 }
 
 fn write_djinn_openai_auth_value(openai: Value) -> Result<()> {
-    super::execution::write_djinn_openai_auth(&djinn_auth_path(), openai)
+    super::execution::write_djinn_openai_auth(&djinn_auth_path(), openai)?;
+    if ["OPENAI_API_KEY", "OPENCODE_AUTH_CONTENT"]
+        .iter()
+        .any(|name| env::var_os(name).is_some())
+    {
+        eprintln!("An explicit environment auth override may mask the saved OpenAI credential");
+    }
+    if effective_djinn_config()
+        .ok()
+        .and_then(|config| {
+            config
+                .providers
+                .get("openai")
+                .and_then(|provider| provider.auth.clone())
+        })
+        .is_some_and(|auth| !auth.trim().is_empty() && auth.trim() != "auto")
+    {
+        eprintln!("providers.openai.auth may mask the saved OpenAI credential");
+    }
+    Ok(())
 }
 
 fn read_secret_line(prompt: &str) -> Result<String> {
@@ -972,6 +864,7 @@ fn enable_terminal_echo() -> bool {
 
 pub(crate) fn djinn_auth_path() -> PathBuf {
     env::var_os("XDG_DATA_HOME")
+        .filter(|root| !root.is_empty())
         .map(PathBuf::from)
         .unwrap_or_else(|| djinn_core::home_dir().join(".local").join("share"))
         .join("djinn")
@@ -987,6 +880,21 @@ mod tests {
     use base64::Engine;
 
     use super::*;
+
+    #[test]
+    fn oauth_proactive_refresh_uses_thirty_second_skew() {
+        let mut oauth = OpenCodeOpenAiOAuthCredential {
+            access: "fixture-access".into(),
+            refresh: "fixture-refresh".into(),
+            expires: current_time_millis() + 29_000,
+            account_id: None,
+        };
+        assert!(!oauth_access_token_is_current(&oauth));
+        oauth.expires = current_time_millis() + 60_000;
+        assert!(oauth_access_token_is_current(&oauth));
+        oauth.access.clear();
+        assert!(!oauth_access_token_is_current(&oauth));
+    }
 
     #[test]
     fn opencode_openai_api_key_reads_provider_key() {

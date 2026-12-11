@@ -6,6 +6,7 @@ import { setTimeout as sleep } from "node:timers/promises"
 import { createServer } from "http"
 import { OpenAIWebSocketPool } from "./ws-pool"
 import { OauthCallbackPage } from "@opencode-ai/core/oauth/page"
+import { fetchWithOAuth, refreshOAuth } from "./codex-auth"
 
 const CLIENT_ID = "app_EMoamEEZ73f0CkXaXp7hrann"
 const ISSUER = "https://auth.openai.com"
@@ -123,19 +124,35 @@ async function exchangeCodeForTokens(code: string, redirectUri: string, pkce: Pk
 }
 
 async function refreshAccessToken(refreshToken: string, issuer = ISSUER): Promise<TokenResponse> {
-  const response = await fetch(`${issuer}/oauth/token`, {
-    method: "POST",
-    headers: { "Content-Type": "application/x-www-form-urlencoded" },
-    body: new URLSearchParams({
-      grant_type: "refresh_token",
-      refresh_token: refreshToken,
-      client_id: CLIENT_ID,
-    }).toString(),
-  })
-  if (!response.ok) {
-    throw new Error(`Token refresh failed: ${response.status}`)
+  try {
+    const response = await fetch(`${issuer}/oauth/token`, {
+      signal: AbortSignal.timeout(20_000),
+      method: "POST",
+      headers: { "Content-Type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({
+        grant_type: "refresh_token",
+        refresh_token: refreshToken,
+        client_id: CLIENT_ID,
+      }).toString(),
+    })
+    if (!response.ok) {
+      void response.body?.cancel().catch(() => {})
+      throw new Error("Refresh rejected")
+    }
+    const tokens: TokenResponse = await response.json()
+    if (
+      typeof tokens.access_token !== "string" ||
+      !tokens.access_token ||
+      typeof tokens.refresh_token !== "string" ||
+      !tokens.refresh_token ||
+      (tokens.expires_in !== undefined && (!Number.isFinite(tokens.expires_in) || tokens.expires_in <= 0))
+    ) {
+      throw new Error("Invalid token response")
+    }
+    return tokens
+  } catch {
+    throw new Error("OpenAI token refresh failed. Run `djinn auth login` and try again.")
   }
-  return response.json()
 }
 
 // Kept as a named export for plugin.codex tests; delegates to the shared branded page.
@@ -319,8 +336,7 @@ export async function CodexAuthPlugin(input: PluginInput, options: CodexAuthPlug
     },
     auth: {
       provider: "openai",
-      async loader(getAuth) {
-        const auth = await getAuth()
+      async loader(getAuth, provider) {
         const websocketFetch = options.experimentalWebSockets
           ? OpenAIWebSocketPool.createWebSocketFetch({ httpFetch: fetch })
           : undefined
@@ -328,83 +344,49 @@ export async function CodexAuthPlugin(input: PluginInput, options: CodexAuthPlug
           websocketFetches.push(websocketFetch)
           websocketFetchInstalled = true
         }
-        if (auth.type !== "oauth") return websocketFetch ? { fetch: websocketFetch } : {}
+        // Config/env keys are explicit overrides, not a snapshot of the saved login.
+        if (provider.options?.apiKey !== undefined) {
+          return { apiKey: provider.options.apiKey, ...(websocketFetch && { fetch: websocketFetch }) }
+        }
 
-        let refreshPromise:
-          | Promise<{
-              access: string
-              accountId: string | undefined
-            }>
-          | undefined
+        let activeWebsocket = websocketFetch
+        let websocketCredential = ""
+        const websocketFor = (identity: string) => {
+          if (!websocketFetch) return
+          if (websocketCredential !== identity) {
+            // Leave previous credentials' in-flight streams alone when the saved login changes.
+            activeWebsocket = OpenAIWebSocketPool.createWebSocketFetch({ httpFetch: fetch })
+            websocketFetches.push(activeWebsocket)
+            websocketCredential = identity
+          }
+          return activeWebsocket
+        }
 
         return {
           apiKey: OAUTH_DUMMY_KEY,
           async fetch(requestInput: RequestInfo | URL, init?: RequestInit) {
-            if (init?.headers) {
-              if (init.headers instanceof Headers) {
-                init.headers.delete("authorization")
-                init.headers.delete("Authorization")
-              } else if (Array.isArray(init.headers)) {
-                init.headers = init.headers.filter(([key]) => key.toLowerCase() !== "authorization")
-              } else {
-                delete init.headers["authorization"]
-                delete init.headers["Authorization"]
-              }
+            const requestHeaders = new Headers(
+              init?.headers ?? (requestInput instanceof Request ? requestInput.headers : undefined),
+            )
+            // A per-model SDK key/header override must also keep its original endpoint and transport.
+            const authorization = requestHeaders.get("authorization")
+            if (authorization && authorization !== `Bearer ${OAUTH_DUMMY_KEY}`) {
+              return websocketFetch
+                ? websocketFetch(requestInput, init)
+                : fetch(requestInput, OpenAIWebSocketPool.withoutInternalHeaders(init))
             }
-
             const currentAuth = await getAuth()
-            if (currentAuth.type !== "oauth")
-              return websocketFetch ? websocketFetch(requestInput, init) : fetch(requestInput, init)
-
-            const authWithAccount = currentAuth as typeof currentAuth & { accountId?: string }
-
-            if (!currentAuth.access || currentAuth.expires < Date.now()) {
-              if (!refreshPromise) {
-                refreshPromise = refreshAccessToken(currentAuth.refresh, issuer)
-                  .then(async (tokens) => {
-                    const accountId = extractAccountId(tokens) || authWithAccount.accountId
-                    await input.client.auth.set({
-                      path: { id: "openai" },
-                      body: {
-                        type: "oauth",
-                        refresh: tokens.refresh_token,
-                        access: tokens.access_token,
-                        expires: Date.now() + (tokens.expires_in ?? 3600) * 1000,
-                        ...(accountId && { accountId }),
-                      },
-                    })
-                    return {
-                      access: tokens.access_token,
-                      accountId,
-                    }
-                  })
-                  .finally(() => {
-                    refreshPromise = undefined
-                  })
+            if (currentAuth?.type !== "oauth") {
+              if (currentAuth?.type !== "api" || !currentAuth.key) {
+                throw new Error("No OpenAI credentials are available. Run `djinn auth login` and try again.")
               }
-
-              const refreshed = await refreshPromise
-              currentAuth.access = refreshed.access
-              authWithAccount.accountId = refreshed.accountId
-            }
-
-            const headers = new Headers()
-            if (init?.headers) {
-              if (init.headers instanceof Headers) {
-                init.headers.forEach((value, key) => headers.set(key, value))
-              } else if (Array.isArray(init.headers)) {
-                for (const [key, value] of init.headers) {
-                  if (value !== undefined) headers.set(key, String(value))
-                }
-              } else {
-                for (const [key, value] of Object.entries(init.headers)) {
-                  if (value !== undefined) headers.set(key, String(value))
-                }
-              }
-            }
-            headers.set("authorization", `Bearer ${currentAuth.access}`)
-            if (authWithAccount.accountId) {
-              headers.set("ChatGPT-Account-Id", authWithAccount.accountId)
+              requestHeaders.set("authorization", `Bearer ${currentAuth.key}`)
+              requestHeaders.delete("chatgpt-account-id")
+              const requestInit = { ...init, headers: requestHeaders }
+              const transport = websocketFor(JSON.stringify(["api", currentAuth.key]))
+              return transport
+                ? transport(requestInput, requestInit)
+                : fetch(requestInput, OpenAIWebSocketPool.withoutInternalHeaders(requestInit))
             }
 
             const parsed =
@@ -416,13 +398,43 @@ export async function CodexAuthPlugin(input: PluginInput, options: CodexAuthPlug
                 ? new URL(codexApiEndpoint)
                 : parsed
 
-            const requestInit = {
-              ...init,
-              body: init?.body,
-              headers,
-            }
-            if (websocketFetch && parsed.pathname.endsWith("/responses")) return websocketFetch(url, requestInit)
-            return fetch(url, OpenAIWebSocketPool.withoutInternalHeaders(requestInit))
+            return fetchWithOAuth(
+              requestInput,
+              init,
+              currentAuth,
+              (observed, rejected) =>
+                refreshOAuth(
+                  observed,
+                  async (refresh, current) => {
+                    const tokens = await refreshAccessToken(refresh, issuer)
+                    return {
+                      access: tokens.access_token,
+                      refresh: tokens.refresh_token,
+                      expires: Date.now() + (tokens.expires_in ?? 3600) * 1000,
+                      accountId: extractAccountId(tokens) || current.accountId,
+                    }
+                  },
+                  rejected,
+                ),
+              async (request, requestInit, credential, retry) => {
+                if (credential.type === "api") {
+                  return fetch(request, OpenAIWebSocketPool.withoutInternalHeaders(requestInit))
+                }
+                const target = request instanceof Request ? new Request(url, request) : url
+                if (
+                  !retry &&
+                  websocketFetch &&
+                  parsed.pathname.endsWith("/responses") &&
+                  !(request instanceof Request)
+                ) {
+                  return websocketFor(JSON.stringify(["oauth", credential.access, credential.accountId]))!(
+                    target,
+                    requestInit,
+                  )
+                }
+                return fetch(target, OpenAIWebSocketPool.withoutInternalHeaders(requestInit))
+              },
+            )
           },
         }
       },

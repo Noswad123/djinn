@@ -1,4 +1,11 @@
-import { describe, expect, test } from "bun:test"
+import { afterEach, beforeEach, describe, expect, test } from "bun:test"
+import fs from "node:fs/promises"
+import os from "node:os"
+import path from "node:path"
+import { Effect } from "effect"
+import { LayerNode } from "@opencode-ai/core/effect/layer-node"
+import { Auth } from "../../src/auth"
+import { LEGACY_IMPORTED, REFRESH_INFLIGHT, withAuthLock } from "../../src/auth/store"
 import {
   CodexAuthPlugin,
   parseJwtClaims,
@@ -7,6 +14,23 @@ import {
   renderOAuthError,
   type IdTokenClaims,
 } from "../../src/plugin/openai/codex"
+
+const originalData = process.env.XDG_DATA_HOME
+const originalOverride = process.env.OPENCODE_AUTH_CONTENT
+const layer = LayerNode.compile(Auth.node)
+let directory: string
+beforeEach(async () => {
+  directory = await fs.mkdtemp(path.join(os.tmpdir(), "codex-plugin-"))
+  process.env.XDG_DATA_HOME = directory
+  delete process.env.OPENCODE_AUTH_CONTENT
+})
+afterEach(async () => {
+  if (originalData === undefined) delete process.env.XDG_DATA_HOME
+  else process.env.XDG_DATA_HOME = originalData
+  if (originalOverride === undefined) delete process.env.OPENCODE_AUTH_CONTENT
+  else process.env.OPENCODE_AUTH_CONTENT = originalOverride
+  if (directory) await fs.rm(directory, { recursive: true, force: true })
+})
 
 function createTestJwt(payload: object): string {
   const header = Buffer.from(JSON.stringify({ alg: "none" })).toString("base64url")
@@ -131,7 +155,7 @@ describe("plugin.codex", () => {
     })
   })
 
-  test("installs websocket transport only when experimental websockets are enabled", async () => {
+  test("installs live auth fetch regardless of initial auth kind or websocket setting", async () => {
     const disabled = await CodexAuthPlugin({} as never)
     const enabled = await CodexAuthPlugin({} as never, { experimentalWebSockets: true })
 
@@ -144,7 +168,7 @@ describe("plugin.codex", () => {
       {} as never,
     )
 
-    expect(disabledOptions.fetch).toBeUndefined()
+    expect(disabledOptions.fetch).toBeFunction()
     expect(enabledOptions.fetch).toBeFunction()
     await enabled.dispose?.()
   })
@@ -193,15 +217,13 @@ describe("plugin.codex", () => {
   })
 
   test("deduplicates concurrent Codex token refreshes", async () => {
-    let auth = {
+    const auth = {
       type: "oauth" as const,
       refresh: "refresh-old",
       access: "",
       expires: 0,
     }
-    const authUpdates: Array<{
-      body: { refresh: string; access: string; expires: number; accountId?: string }
-    }> = []
+    await withAuthLock((store) => store.write({ openai: auth, [LEGACY_IMPORTED]: ["openai"], future: { keep: true } }))
     let resolveRefresh: (() => void) | undefined
     const refreshReady = new Promise<void>((resolve) => {
       resolveRefresh = resolve
@@ -210,6 +232,7 @@ describe("plugin.codex", () => {
     const apiRequests: { authorization: string | null; accountId: string | null }[] = []
 
     using server = Bun.serve({
+      hostname: "127.0.0.1",
       port: 0,
       async fetch(request) {
         const url = new URL(request.url)
@@ -237,52 +260,41 @@ describe("plugin.codex", () => {
       },
     })
 
-    const hooks = await CodexAuthPlugin(
-      {
-        client: {
-          auth: {
-            async set(input: { body: { refresh: string; access: string; expires: number; accountId?: string } }) {
-              authUpdates.push(input)
-              auth = {
-                type: "oauth",
-                refresh: input.body.refresh,
-                access: input.body.access,
-                expires: input.body.expires,
-                ...(input.body.accountId && { accountId: input.body.accountId }),
-              }
-            },
-          },
-        } as never,
-        project: {} as never,
-        directory: "",
-        worktree: "",
-        experimental_workspace: {
-          register() {},
-        },
-        serverUrl: new URL("https://example.com"),
-        $: {} as never,
-      },
-      {
-        issuer: server.url.origin,
-        codexApiEndpoint: new URL("/backend-api/codex/responses", server.url).toString(),
-      },
+    const hooks = await CodexAuthPlugin({} as never, {
+      issuer: server.url.origin,
+      codexApiEndpoint: new URL("/backend-api/codex/responses", server.url).toString(),
+    })
+    const loaded = await hooks.auth!.loader!(
+      () =>
+        Effect.runPromise(
+          Effect.flatMap(Auth.Service, (service) => service.get("openai")).pipe(Effect.provide(layer)),
+        ) as never,
+      {} as never,
     )
-    const loaded = await hooks.auth!.loader!(async () => auth as never, {} as never)
 
     const first = loaded.fetch!("https://api.openai.com/v1/responses")
     const second = loaded.fetch!("https://api.openai.com/v1/responses")
 
-    await waitFor(() => refreshRequests === 1)
-    expect(apiRequests).toHaveLength(0)
-
-    resolveRefresh!()
-    await Promise.all([first, second])
+    try {
+      await waitFor(() => refreshRequests === 1)
+      expect(apiRequests).toHaveLength(0)
+    } finally {
+      resolveRefresh!()
+      await Promise.all([first, second])
+      await hooks.dispose?.()
+    }
 
     expect(refreshRequests).toBe(1)
-    expect(authUpdates).toHaveLength(1)
-    expect(authUpdates[0]?.body.refresh).toBe("refresh-new")
-    expect(authUpdates[0]?.body.access).toBe("access-new")
-    expect(authUpdates[0]?.body.accountId).toBe("acc-123")
+    const persisted = await withAuthLock((store) => store.read())
+    expect(persisted.openai).toMatchObject({
+      type: "oauth",
+      refresh: "refresh-new",
+      access: "access-new",
+      accountId: "acc-123",
+    })
+    expect(persisted.future).toEqual({ keep: true })
+    expect(persisted[LEGACY_IMPORTED]).toEqual(["openai"])
+    expect(persisted[REFRESH_INFLIGHT]).toBeUndefined()
     expect(apiRequests).toEqual([
       { authorization: "Bearer access-new", accountId: "acc-123" },
       { authorization: "Bearer access-new", accountId: "acc-123" },

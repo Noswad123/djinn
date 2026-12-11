@@ -1,19 +1,16 @@
-use std::env;
 use std::io::{self, IsTerminal};
 use std::path::Path;
 use std::sync::Arc;
 
 use anyhow::{Context, Result};
 use djinn_agent::{
-    tools_with_policies_file_history_and_gate, AgentProgressEvent, AgentRuntime, CopilotClient,
-    ModelClient, ModelMessage, ModelRequest, OpenAiAuth, OpenAiClient, PermissionGate,
+    tools_with_policies_file_history_and_gate, AgentProgressEvent, AgentRuntime, ModelClient,
+    ModelMessage, ModelRequest, PermissionGate,
 };
 use djinn_memory::{
     AgentSessionId, AgentSessionStore, JsonlAgentSessionStore, JsonlFileHistoryStore,
 };
 
-use crate::auth::copilot::resolve_copilot_token;
-use crate::auth::openai::resolve_openai_auth;
 use crate::model::resolution::is_copilot_model;
 use crate::permission::gate::TerminalPermissionGate;
 use crate::policy::resolution::{
@@ -37,11 +34,7 @@ where
     F: FnMut(AgentProgressEvent) -> Result<()>,
 {
     if is_copilot_model(&model) {
-        let token = resolve_copilot_token(api_key)?;
-        let endpoint = base_url
-            .or_else(|| env::var("GITHUB_COPILOT_CHAT_COMPLETIONS_URL").ok())
-            .unwrap_or_else(|| "https://api.githubcopilot.com/chat/completions".to_string());
-        let client = CopilotClient::with_endpoint(token, endpoint);
+        let client = crate::auth::execution::live_copilot_client(api_key, base_url)?;
         return complete_messages_with_client(
             store,
             id,
@@ -129,15 +122,6 @@ where
 pub(crate) fn resolve_openai_client(
     api_key: Option<String>,
     base_url: Option<String>,
-) -> Result<OpenAiClient> {
-    let auth = resolve_openai_auth(api_key)?;
-    Ok(match auth {
-        OpenAiAuth::ApiKey(api_key) => {
-            let base_url = base_url
-                .or_else(|| env::var("OPENAI_BASE_URL").ok())
-                .unwrap_or_else(|| "https://api.openai.com/v1".to_string());
-            OpenAiClient::with_base_url(api_key, base_url)
-        }
-        OpenAiAuth::OAuth(oauth) => OpenAiClient::with_oauth(oauth),
-    })
+) -> Result<crate::auth::execution::LiveOpenAiClient> {
+    crate::auth::execution::live_openai_client(api_key, base_url)
 }

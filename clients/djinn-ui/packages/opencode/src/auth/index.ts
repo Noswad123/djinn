@@ -1,15 +1,20 @@
 import { LayerNode } from "@opencode-ai/core/effect/layer-node"
-import path from "path"
-import { Effect, Layer, Record, Result, Schema, Context } from "effect"
+import { Effect, Layer, Option, Schema, Context } from "effect"
 import { NonNegativeInt } from "@opencode-ai/core/schema"
-import { Global } from "@opencode-ai/core/global"
-import { FSUtil } from "@opencode-ai/core/fs-util"
+import {
+  canonicalProvider,
+  importedProviders,
+  LEGACY_IMPORTED,
+  parseAuth,
+  providerKey,
+  REFRESH_INFLIGHT,
+  withAuthLock,
+} from "./store"
 
 export const OAUTH_DUMMY_KEY = "opencode-oauth-dummy-key"
 
-const file = path.join(Global.Path.data, "auth.json")
-
-const fail = (message: string) => (cause: unknown) => new AuthError({ message, cause })
+const fail = () =>
+  new AuthError({ message: "Could not access auth data; check the Djinn auth store and any explicit auth override" })
 
 export class Oauth extends Schema.Class<Oauth>("OAuth")({
   type: Schema.Literal("oauth"),
@@ -52,46 +57,75 @@ export class Service extends Context.Service<Service, Interface>()("@opencode/Au
 const layer = Layer.effect(
   Service,
   Effect.gen(function* () {
-    const fsys = yield* FSUtil.Service
     const decode = Schema.decodeUnknownOption(Info)
 
-    const all = Effect.fn("Auth.all")(function* () {
-      if (process.env.OPENCODE_AUTH_CONTENT) {
-        try {
-          return JSON.parse(process.env.OPENCODE_AUTH_CONTENT)
-        } catch (err) {}
-      }
+    const read = Effect.tryPromise({
+      try: async () =>
+        process.env.OPENCODE_AUTH_CONTENT !== undefined
+          ? parseAuth(process.env.OPENCODE_AUTH_CONTENT)
+          : withAuthLock((store) => store.read()),
+      catch: fail,
+    })
 
-      const data = (yield* fsys.readJson(file).pipe(Effect.orElseSucceed(() => ({})))) as Record<string, unknown>
-      return Record.filterMap(data, (value) => Result.fromOption(decode(value), () => undefined))
+    const all = Effect.fn("Auth.all")(function* () {
+      const data = yield* read
+      return Object.fromEntries(
+        [...new Set(Object.keys(data).map(canonicalProvider))].flatMap((id) => {
+          const info = decode(data[providerKey(data, id)!])
+          return Option.isSome(info) ? [[id, info.value] as const] : []
+        }),
+      )
     })
 
     const get = Effect.fn("Auth.get")(function* (providerID: string) {
-      return (yield* all())[providerID]
+      const data = yield* read
+      const key = providerKey(data, providerID)
+      if (key === undefined) return undefined
+      const info = decode(data[key])
+      if (Option.isNone(info))
+        return yield* new AuthError({ message: "Invalid credential in auth data for requested provider" })
+      return info.value
     })
 
     const set = Effect.fn("Auth.set")(function* (key: string, info: Info) {
-      const norm = key.replace(/\/+$/, "")
-      const data = yield* all()
-      if (norm !== key) delete data[key]
-      delete data[norm + "/"]
-      yield* fsys
-        .writeJson(file, { ...data, [norm]: info }, 0o600)
-        .pipe(Effect.mapError(fail("Failed to write auth data")))
+      yield* mutate(key, info)
     })
 
     const remove = Effect.fn("Auth.remove")(function* (key: string) {
-      const norm = key.replace(/\/+$/, "")
-      const data = yield* all()
-      delete data[key]
-      delete data[norm]
-      yield* fsys.writeJson(file, data, 0o600).pipe(Effect.mapError(fail("Failed to write auth data")))
+      yield* mutate(key)
     })
+
+    const mutate = (key: string, info?: Info) =>
+      Effect.tryPromise({
+        try: async () => {
+          const norm = canonicalProvider(key)
+          if (norm.startsWith("_djinn_")) throw new Error("Reserved auth provider ID")
+          await withAuthLock(async (store) => {
+            const data = await store.read()
+            for (const entry of Object.keys(data)) {
+              if (canonicalProvider(entry) === norm) delete data[entry]
+            }
+            if (info)
+              Object.defineProperty(data, norm, { value: info, enumerable: true, configurable: true, writable: true })
+            data[LEGACY_IMPORTED] = [...new Set([...importedProviders(data), norm])]
+            await store.write(data)
+            if (norm === "openai" && REFRESH_INFLIGHT in data) {
+              delete data[REFRESH_INFLIGHT]
+              await store.write(data)
+            }
+            if (info && norm === "openai" && process.env.OPENAI_API_KEY)
+              console.warn("OPENAI_API_KEY may mask the saved OpenAI credential")
+            if (process.env.OPENCODE_AUTH_CONTENT !== undefined)
+              console.warn("OPENCODE_AUTH_CONTENT masks changes saved to the Djinn auth store")
+          })
+        },
+        catch: fail,
+      })
 
     return Service.of({ get, all, set, remove })
   }),
 )
 
-export const node = LayerNode.make({ service: Service, layer: layer, deps: [FSUtil.node] })
+export const node = LayerNode.make({ service: Service, layer: layer, deps: [] })
 
 export * as Auth from "."
