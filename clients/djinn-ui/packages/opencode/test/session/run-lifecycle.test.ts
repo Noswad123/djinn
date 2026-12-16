@@ -91,6 +91,7 @@ for (const entry of cases) {
       expect(events.map((event) => event.phase)).toEqual(["owned", "settled"])
       expect(events[1].runID).toBe(events[0].runID)
       expect(events[1].outcome).toBe(entry.outcome)
+      expect(events[1].finish).toBe(entry.message.info.role === "assistant" ? entry.message.info.finish : undefined)
       expect(events[1].order).toBe(events[0].order)
       expect(lifecycle.current(events[0])).toBeUndefined()
     }),

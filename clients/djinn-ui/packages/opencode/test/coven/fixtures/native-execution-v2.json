@@ -1,0 +1,73 @@
+[
+  {
+    "contract": "djinn.native-events.v2",
+    "instance_id": "11111111-1111-4111-8111-111111111111",
+    "session_id": "ses_arc0059",
+    "sequence": 1,
+    "event": "session.execution",
+    "activity": "busy",
+    "operation": {
+      "instance_id": "22222222-2222-4222-8222-222222222222",
+      "run_id": "33333333-3333-4333-8333-333333333333",
+      "order": 1,
+      "state": "running",
+      "reason": "run_started",
+      "age_ms": 0
+    },
+    "pending": []
+  },
+  {
+    "contract": "djinn.native-events.v2",
+    "instance_id": "11111111-1111-4111-8111-111111111111",
+    "session_id": "ses_arc0059",
+    "sequence": 2,
+    "event": "session.execution",
+    "activity": "idle",
+    "operation": {
+      "instance_id": "22222222-2222-4222-8222-222222222222",
+      "run_id": "33333333-3333-4333-8333-333333333333",
+      "order": 1,
+      "state": "succeeded",
+      "reason": "response_completed",
+      "age_ms": 10
+    },
+    "pending": []
+  },
+  {
+    "contract": "djinn.native-events.v2",
+    "instance_id": "11111111-1111-4111-8111-111111111111",
+    "session_id": "ses_arc0059",
+    "sequence": 3,
+    "event": "session.execution",
+    "activity": "busy",
+    "operation": {
+      "instance_id": "22222222-2222-4222-8222-222222222222",
+      "run_id": "44444444-4444-4444-8444-444444444444",
+      "order": 2,
+      "state": "running",
+      "reason": "run_started",
+      "age_ms": 0
+    },
+    "pending": [
+      { "kind": "permission", "request_id": "per_example", "occurrence_id": "55555555-5555-4555-8555-555555555555" },
+      { "kind": "question", "request_id": "que_example", "occurrence_id": "66666666-6666-4666-8666-666666666666" }
+    ]
+  },
+  {
+    "contract": "djinn.native-events.v2",
+    "instance_id": "11111111-1111-4111-8111-111111111111",
+    "session_id": "ses_arc0059",
+    "sequence": 4,
+    "event": "session.execution",
+    "activity": "idle",
+    "operation": {
+      "instance_id": "22222222-2222-4222-8222-222222222222",
+      "run_id": "44444444-4444-4444-8444-444444444444",
+      "order": 2,
+      "state": "failed",
+      "reason": "response_truncated",
+      "age_ms": 20
+    },
+    "pending": []
+  }
+]

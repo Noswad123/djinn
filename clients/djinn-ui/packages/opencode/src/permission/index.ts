@@ -11,7 +11,10 @@ import { DecisionControl } from "@/session/decision-control"
 export const Event = PermissionV1.Event
 
 export interface Interface {
-  readonly attention: (sessionID: string) => Effect.Effect<DecisionControl.Sample<DecisionControl.Summary>>
+  readonly attention: (
+    sessionID: string,
+    limit?: 32 | 128,
+  ) => Effect.Effect<DecisionControl.Sample<DecisionControl.Summary>>
   readonly decision: (
     sessionID: string,
     ref: DecisionControl.Reference,
@@ -198,8 +201,8 @@ const layer = Layer.effect(
       yield* settle(batch, input.reply, input.message)
     }, Effect.uninterruptible)
 
-    const attention = Effect.fn("Permission.attention")(function* (sessionID: string) {
-      return DecisionControl.summary((yield* InstanceState.get(state)).pending, sessionID)
+    const attention = Effect.fn("Permission.attention")(function* (sessionID: string, limit?: 32 | 128) {
+      return DecisionControl.summary((yield* InstanceState.get(state)).pending, sessionID, limit)
     })
     const decision = Effect.fn("Permission.decision")(function* (sessionID: string, ref: DecisionControl.Reference) {
       const pending = (yield* InstanceState.get(state)).pending

@@ -12,6 +12,7 @@ export const Event = SessionStatusEvent
 
 export interface Interface {
   readonly get: (sessionID: SessionID) => Effect.Effect<Info>
+  readonly snapshot: (sessionID: SessionID) => Effect.Effect<{ value: Info; current: () => boolean }>
   readonly list: () => Effect.Effect<Map<SessionID, Info>>
   readonly set: (sessionID: SessionID, status: Info) => Effect.Effect<void>
 }
@@ -39,6 +40,12 @@ const layer = Layer.effect(
 
     const list = Effect.fn("SessionStatus.list")(function* () {
       return new Map((yield* InstanceState.get(state)).statuses)
+    })
+
+    const snapshot = Effect.fn("SessionStatus.snapshot")(function* (sessionID: SessionID) {
+      const data = yield* InstanceState.get(state)
+      const entry = data.statuses.get(sessionID)
+      return { value: entry ?? { type: "idle" as const }, current: () => data.statuses.get(sessionID) === entry }
     })
 
     const set = Effect.fn("SessionStatus.set")(function* (sessionID: SessionID, status: Info) {
@@ -69,7 +76,7 @@ const layer = Layer.effect(
       )
     })
 
-    return Service.of({ get, list, set })
+    return Service.of({ get, snapshot, list, set })
   }),
 )
 

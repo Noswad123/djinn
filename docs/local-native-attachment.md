@@ -120,16 +120,62 @@ the existing reporter's sticky child/ended fences; qualification emits neither
 `session.updated` nor native facts. Existing `djinn.native-events.v1` reporting
 and wire/status enum semantics are unchanged.
 
-### Quiet-Root Status Sampling
+### Native Execution Snapshots
 
 `qualify` remains pure: no event, sequence consumption or activity refresh. After
-valid selection, the separate `observeStatus` method uses
-`src/plugin/native-status-snapshot.ts` to read actual local `Session.Service.get`
-and `SessionStatus.Service.get`, independently of hosting. It accepts explicit
-busy/retry/idle readings with exact root/directory/implicit-local checks. The closed
-actual local native service's `get` defines canonical idle by default; this is
-documented native-owned state semantics, not process liveness. SDK sparse status
-list absence is never used to infer idle.
+valid selection, `observeStatus` uses `src/plugin/native-status-snapshot.ts` to read
+the actual local Session, SessionStatus, RunLifecycle, Permission and Question
+owners. Native response and shell lifecycle callbacks also trigger fresh reads without
+requiring selected-root sampling. The Effect bridge captures the actual directory
+and workspace at plugin initialization; callbacks do not infer context from their
+caller. Disposal unsubscribes lifecycle listeners and aborts owned reads.
+
+The existing `agent report-native` route now additionally emits closed
+`djinn.native-events.v2` / `session.execution` frames: reporter instance, session,
+shared instance-wide sequence, activity, operation and complete current pending
+decisions. The [shared producer fixture](../clients/djinn-ui/packages/opencode/test/coven/fixtures/native-execution-v2.json)
+is checked against actual reporter subprocess output. The envelope has exactly
+eight fields including `contract`; it contains no prompts, paths, answers, errors
+or terminal identity. v1 events and the activity-only internal reader remain
+unchanged. New Coven accepts v1; old Coven rejects v2. Stronger semantics require
+source upgrades of both consumers, not implicit installation or configuration
+migration. Existing sessions are not modified by upgrading source.
+
+Operation identity is the native execution instance UUID, run UUID and ownership
+order, distinct from reporter identity. A running operation is `running/run_started`.
+Native completion is `succeeded/response_completed`, not task acceptance. Finish
+reason `length`, even from normally returned provider work, is
+`failed/response_truncated` ("Response truncated: output limit reached"). Native
+failure, cancellation and abandonment preserve their existing precedence. Numen's
+shared completion classifier is unchanged; the lifecycle retains finish detail for
+this reporting classification. Ownership settled without an eligible final result
+projects neutral abandonment, not success, preserving its newer run/order fence
+even when ownership and settlement occur before the next snapshot.
+All newer native ownership, including shell work, supersedes response evidence.
+Shell ownership reports running with its own native run/order; shell settlement
+reports neutral abandonment, never inferred response success. The existing
+response-only `RunLifecycle.current()` meaning used by Numen is unchanged.
+
+The native owner retains at most 256 latest settlements for at most 30 seconds,
+using monotonic original settlement age. Sampling, metadata and transport never
+reset that age. Duplicate or delayed settlement cannot replace newer active work.
+Pending reads contain up to 128 current permission/question references, including
+native occurrence UUIDs. Revalidation keeps the same occurrence; reused request IDs
+get new occurrences. Incomplete, overflowing, unavailable or inconsistent native
+reads emit no snapshot, never a false empty list. Native revision and lifecycle
+identity predicates fence queued frames as well as read completion.
+Adapter generations and native pending-membership predicates are session-scoped,
+so another root's lifecycle or decision cannot discard a valid observation.
+The adapter retains at most 256 generation tokens and 32 dirty roots. A native
+generation gets at most one dirty resampling retry after invalidation, including
+invalidation discovered when a queued frame reaches transport. Unavailable or
+throwing native reads do not retry themselves. Deletion and disposal clear dirty
+work and fence older queued frames.
+
+Explicit busy/retry/idle readings require exact root/directory/implicit-local
+checks. SessionStatus `get` defines canonical idle by default; this is native-owned
+state semantics, not process liveness. SDK sparse status list absence is never used
+to infer idle.
 
 Native `SessionStatus.set` commits state and publishes under a per-instance,
 per-session semaphore, preserving concurrent setter/publication order and fencing
@@ -138,18 +184,25 @@ can read committed state. Samples retain an immutable query-start timestamp thro
 query, queue and IPC within one total 1,900 ms budget; completion never restamps
 freshness, replays old evidence or applies age twice. Source errors never mean idle.
 
-Sampling is at most once per second, with a 1,900 ms bound. Selection change,
+Selected-root sampling is at most once per second, with a 1,900 ms bound. Selection change,
 unmount, deletion, reporter replacement/ambiguity and newer native callbacks cancel
-or fence stale results. A successful fresh native query emits through the existing
-`djinn.native-events.v1` status contract and renews only activity. It does not renew
-permission/question pending occurrences, acknowledge them or prove success/error.
-Attachment heartbeat alone still renews no activity. Failed samples update no
-activity; retained evidence becomes Unknown after the 30-second ceiling.
+or fence stale results. A successful fresh v2 native query reconciles activity and
+the complete current permission/question set atomically, including waits lasting
+over 30 seconds and their resolution. It neither acknowledges decisions nor renews
+terminal result age. Attachment heartbeat alone renews no native evidence. Failed
+samples update no activity; retained evidence expires after the 30-second ceiling.
+The receiver conservatively subtracts the existing 1,900 ms transport budget from
+the remaining result lifetime (`30000 - age_ms - 1900`).
 
 This recovers quiet mounted normal full-TUI roots, not every live Unknown. No fresh
 evidence, expiry, invalid/unavailable native query and unsupported profiles remain
 different Unknown causes. Unmounted, event-only, remote and unavailable profiles
 still have no automatic status heartbeat; a live process never silently means idle.
+This slice does not cover Rust ask/session run, mini, remote/external, child
+projection or v2 execution. There is no native execution pause in this slice and
+no synthetic pause or generic intervention signal. Permission and question owners
+are the only claimed attention sources. Receiver state is volatile across restart;
+no receiver-epoch handshake or visible-sidebar acceptance is claimed here.
 
 Each frontend has its own UUID and increasing positive safe revision. A 1-second
 heartbeat only observes a still-mounted loaded Chat selection. Frontend RPC and
@@ -172,6 +225,55 @@ frontend observations can requalify the new reporter without changing the pinned
 target. Shutdown waits boundedly for releases/children/RPC. A lost release relies
 on Coven's 5-second lease expiry. An uncertain mutation is never retried; any next
 heartbeat is a new view observation, metadata lookup and revision.
+
+## Source Validation
+
+Reuse the already installed dependency symlinks; do not install packages. From
+`clients/djinn-ui/packages/opencode`, the following creates a private disk-backed
+run and maps workspace package exports to the checkout under test, rather than
+following dependency symlinks into a different checkout:
+
+```sh
+cache_root="${XDG_CACHE_HOME:-$HOME/.cache}/agent-test-runs"
+# Use an existing verified disk-backed root and keep its path short for Unix sockets.
+df -T -h "$cache_root"
+run=$(mktemp -d "$cache_root/a.XXXXXX")
+trap 'rc=$?; trap - EXIT; rm -rf -- "$run" || exit 1; exit "$rc"' EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+export TMPDIR="$run" CARGO_TARGET_DIR="$run/target" DJINN_SHARING_TEST_ROOT="$run"
+bun test/coven/fixtures/workspace-tsconfig.ts "$run/tsconfig.json"
+bun typecheck --incremental false --project "$run/tsconfig.json"
+bun test --tsconfig-override "$run/tsconfig.json" --timeout 30000 \
+  test/coven test/session/run-lifecycle.test.ts test/plugin/native-event-reporter.test.ts \
+  test/session/decision-control.test.ts test/session/decision-control-wire.test.ts test/numen
+```
+
+The short run-directory name accommodates the standalone decision fixture's Unix
+socket path bound. The [mapping generator](../clients/djinn-ui/packages/opencode/test/coven/fixtures/workspace-tsconfig.ts)
+only writes its supplied output file, not project configuration or dependencies.
+For cross-repository producer checks, pass the same `--tsconfig-override` argument
+to each Bun producer process; a parent Bun process's CLI override is not inherited
+by separately launched Bun processes. Generate mappings with the working directory
+of the source checkout actually being tested.
+
+The earlier Numen publication expectation was reproduced on unchanged base source
+`01e77cf` in `/home/jdawson/Projects/djinn` and on the implementation worktree:
+the exact test failed in both with expected idle / actual busy. The native status
+owner already commits before publication. Only the worktree's stale expectation
+and test name were corrected; its blocked-publication/no-regression assertions
+remain. No Numen response classifier or base-checkout source was changed.
+
+The optional sibling Coven integration test
+`real_djinn_reporter_reaches_native_ingress_and_presentation` uses the
+[reporter driver](../clients/djinn-ui/packages/opencode/test/coven/fixtures/coven-ingress-driver.ts)
+to send these snapshot fixtures through actual Djinn reporting, Coven CLI/receiver
+and generic presentation. It checks running, success, mixed waits, partial wait
+resolution, resumed running and truncation/error with stable observation identity.
+It does not run a model or physically render Kitsune. The driver imports only the
+reporter directly, so unlike full native-owner fixtures it needs no workspace
+package source mappings. See the matching Coven native execution contract for
+the opt-in test command and explicit source/binary selection.
 
 ## Coven Requirements
 

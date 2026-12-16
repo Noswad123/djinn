@@ -19,7 +19,82 @@ export function createNativeEventAdapter(
   let qualifying = false
   let sampling = false
   let sampledAt = -Infinity
-  let mutation = 0
+  const generations = new Map<string, { retried: boolean }>()
+  const refresh = new Set<string>()
+  const controller = new AbortController()
+  const unsubscribe = snapshotStatus?.subscribe?.((id) => {
+    invalidate(id)
+    requestSnapshot(id)
+  })
+
+  function invalidate(id: string) {
+    if (generations.has(id) || generations.size < 256) generations.set(id, { retried: false })
+  }
+
+  function retrySnapshot(id: string) {
+    const generation = generations.get(id)
+    if (!generation || generation.retried) return
+    generation.retried = true
+    requestSnapshot(id)
+  }
+
+  function requestSnapshot(id: string) {
+    if (disposed || !snapshotStatus?.subscribe || refresh.size >= 32) return
+    refresh.add(id)
+    void drainSnapshots()
+  }
+
+  async function drainSnapshots() {
+    if (disposed || sampling || draining || queue.length) return
+    const id = refresh.values().next().value
+    if (!id) return
+    refresh.delete(id)
+    await sample(id, controller.signal, () => true)
+  }
+
+  async function sample(id: string, signal: AbortSignal, current: () => boolean) {
+    if (!snapshotStatus || disposed || sampling || draining || queue.length || signal.aborted || !current()) return
+    if (!generations.has(id)) invalidate(id)
+    const stamp = generations.get(id)
+    if (!stamp) return
+    const observed = now()
+    sampling = true
+    let nativeCurrent = () => true
+    // The worker aborts its lookup signal after a successful read as cleanup.
+    // Queued evidence is fenced by selection/native generation, not that signal.
+    const valid = () => {
+      if (disposed || !current()) return false
+      if (generations.get(id) === stamp && nativeCurrent()) return true
+      // One dirty retry per native generation, never a retry of an unavailable read.
+      retrySnapshot(id)
+      return false
+    }
+    try {
+      const result = await snapshotStatus(id, signal)
+      const age = now() - observed
+      if (signal.aborted || !valid() || !Number.isFinite(age) || age < 0 || age >= 1900 || !result) return
+      nativeCurrent = result.current ?? nativeCurrent
+      if (!valid()) return
+      const info = result.info as { directory?: unknown; workspaceID?: unknown; parentID?: unknown } | null
+      const status = result.status as { type?: unknown } | null
+      if (!info || info.directory !== input.directory || info.workspaceID !== undefined || info.parentID != null) return
+      if (
+        !status ||
+        Array.isArray(status) ||
+        (status.type !== "busy" && status.type !== "retry" && status.type !== "idle")
+      )
+        return
+      if (!reporter.rootEligible(id, info) || !reporter.registerMetadata(id, info)) return
+      if (result.execution) reporter.execution(id, result.execution, observed, valid)
+      else reporter.event({ type: "session.status", properties: { sessionID: id, status } }, observed, valid)
+    } catch {
+      // A failed or inconsistent native read must never clear pending decisions.
+    } finally {
+      sampling = false
+      if (!disposed && current() && generations.get(id) !== stamp) retrySnapshot(id)
+      void drainSnapshots()
+    }
+  }
   const unregister =
     typeof input.directory === "string" && isAbsolute(input.directory)
       ? registerAttachmentReporter(input.directory, {
@@ -28,44 +103,8 @@ export function createNativeEventAdapter(
             if (!snapshotStatus || disposed || sampling || draining || queue.length || signal.aborted || !current())
               return
             if (now() - sampledAt < 1000) return
-            const observed = now()
-            sampledAt = observed
-            sampling = true
-            const stamp = mutation
-            const valid = () => !disposed && stamp === mutation && current()
-            try {
-              const result = await snapshotStatus(id, signal)
-              const age = now() - observed
-              if (signal.aborted || !valid() || !Number.isFinite(age) || age < 0 || age >= 1900 || !result) return
-              const info = result.info as {
-                id?: unknown
-                directory?: unknown
-                workspaceID?: unknown
-                parentID?: unknown
-              } | null
-              const status = result.status as { type?: unknown } | null
-              if (
-                !info ||
-                info.directory !== input.directory ||
-                info.workspaceID !== undefined ||
-                info.parentID != null
-              )
-                return
-              if (
-                !status ||
-                Array.isArray(status) ||
-                (status.type !== "busy" && status.type !== "retry" && status.type !== "idle")
-              )
-                return
-              if (!reporter.rootEligible(id, info) || !reporter.registerMetadata(id, info)) return
-              // Query and queue share one conservative age budget; completion
-              // must not turn a delayed read into fresh evidence.
-              reporter.event({ type: "session.status", properties: { sessionID: id, status } }, observed, valid)
-            } catch {
-              // Unavailable status leaves hosting independent and activity to expire.
-            } finally {
-              sampling = false
-            }
+            sampledAt = now()
+            await sample(id, signal, current)
           },
           async qualify(id, signal) {
             if (disposed || qualifying || signal.aborted) return false
@@ -137,16 +176,23 @@ export function createNativeEventAdapter(
       }
     } finally {
       draining = false
+      void drainSnapshots()
     }
   }
 
   return {
     event(event: unknown) {
       if (disposed || !nativeEventType(event)) return
-      mutation++
+      const native = event as { type: string; properties?: { sessionID?: string; info?: { id?: string } } }
+      const id = native.properties?.sessionID ?? native.properties?.info?.id
+      if (id) invalidate(id)
       const deletion = event as { type?: string; properties?: { info?: { id?: string } } }
       if (deletion?.type === "session.deleted") {
         const id = deletion.properties?.info?.id
+        if (id) {
+          generations.delete(id)
+          refresh.delete(id)
+        }
         for (let i = queue.length - 1; i >= 0; i--) {
           const queued = queue[i]!.event as { properties?: { sessionID?: string; info?: { id?: string } } }
           if (id && (queued?.properties?.sessionID === id || queued?.properties?.info?.id === id)) queue.splice(i, 1)
@@ -160,10 +206,15 @@ export function createNativeEventAdapter(
       }
       if (queue.length >= 32) return
       queue.push({ event, time: now() })
+      if (id && native.type !== "session.deleted") requestSnapshot(id)
       void drain()
     },
     async dispose() {
       disposed = true
+      unsubscribe?.()
+      controller.abort()
+      refresh.clear()
+      generations.clear()
       queue.length = 0
       lookup?.controller.abort()
       await unregister()

@@ -33,7 +33,10 @@ import { RuntimeFlags } from "@/effect/runtime-flags"
 import { EventV2Bridge } from "@/event-v2-bridge"
 import { InstallationChannel } from "@opencode-ai/core/installation/version"
 import { SessionStatus } from "@/session/status"
-import { makeNativeStatusSnapshot, type NativeStatusSnapshot } from "./native-status-snapshot"
+import { makeNativeExecutionSnapshot, type NativeStatusSnapshot } from "./native-status-snapshot"
+import { RunLifecycle } from "../session/run-lifecycle"
+import { Permission } from "../permission"
+import { Question } from "../question"
 
 type State = {
   hooks: Hooks[]
@@ -132,14 +135,20 @@ const layer = Layer.effect(
     const flags = yield* RuntimeFlags.Service
     const sessions = yield* Session.Service
     const statuses = yield* SessionStatus.Service
+    const lifecycle = yield* RunLifecycle.Service
+    const permissions = yield* Permission.Service
+    const questions = yield* Question.Service
 
     const state = yield* InstanceState.make<State>(
       Effect.fn("Plugin.state")(function* (ctx) {
         const hooks: Hooks[] = []
         const bridge = yield* EffectBridge.make()
-        const snapshotStatus = yield* makeNativeStatusSnapshot.pipe(
+        const snapshotStatus = yield* makeNativeExecutionSnapshot.pipe(
           Effect.provideService(Session.Service, sessions),
           Effect.provideService(SessionStatus.Service, statuses),
+          Effect.provideService(RunLifecycle.Service, lifecycle),
+          Effect.provideService(Permission.Service, permissions),
+          Effect.provideService(Question.Service, questions),
         )
 
         function publishPluginError(message: string) {
@@ -318,7 +327,16 @@ const layer = Layer.effect(
 export const node = LayerNode.make({
   service: Service,
   layer: layer,
-  deps: [EventV2Bridge.node, Config.node, RuntimeFlags.node, Session.node, SessionStatus.node],
+  deps: [
+    EventV2Bridge.node,
+    Config.node,
+    RuntimeFlags.node,
+    Session.node,
+    SessionStatus.node,
+    RunLifecycle.node,
+    Permission.node,
+    Question.node,
+  ],
 })
 
 export * as Plugin from "."
