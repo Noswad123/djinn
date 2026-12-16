@@ -725,7 +725,7 @@ describe("Numen", () => {
     }),
   )
 
-  it.effect("event state cannot regress while the status publisher has not mutated its map", () =>
+  it.effect("event state cannot regress while committed status publication is blocked", () =>
     Effect.gen(function* () {
       const service = yield* Numen.Service
       const store = yield* InstanceStore.Service
@@ -750,7 +750,8 @@ describe("Numen", () => {
         .provide({ directory }, statuses.set(selected.id, { type: "busy" }))
         .pipe(Effect.forkScoped)
       yield* Deferred.await(entered)
-      expect((yield* store.provide({ directory }, statuses.get(selected.id))).type).toBe("idle")
+      // The native owner commits before invoking publication callbacks.
+      expect((yield* store.provide({ directory }, statuses.get(selected.id))).type).toBe("busy")
       yield* TestClock.adjust("2 seconds")
       expect(record.snapshots.at(-1)?.[0]?.state).toBe("working")
       yield* Deferred.succeed(resume, undefined)

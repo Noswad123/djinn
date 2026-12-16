@@ -252,8 +252,13 @@ export function capture<T extends { id: string; sessionID: string }>(kind: Kind,
 }
 
 export type Entry = { info: { id: string; sessionID: string }; occurrence_id: string; detail?: Detail }
-export function summary<T extends Entry>(pending: PendingMap<string, T>, sid: string): Sample<Summary> {
+export function summary<T extends Entry>(
+  pending: PendingMap<string, T>,
+  sid: string,
+  limit: 32 | 128 = 32,
+): Sample<Summary> {
   const requests: Meta[] = []
+  const observed: T[] = []
   let omitted = 0
   const iterator = pending.values()
   for (let scanned = 0; scanned < 256; scanned++) {
@@ -261,7 +266,8 @@ export function summary<T extends Entry>(pending: PendingMap<string, T>, sid: st
     if (next.done) break
     const entry = next.value
     if (entry.info.sessionID !== sid) continue
-    if (requests.length === 32) {
+    observed.push(entry)
+    if (requests.length === limit) {
       omitted++
       continue
     }
@@ -281,7 +287,13 @@ export function summary<T extends Entry>(pending: PendingMap<string, T>, sid: st
   const revision = pending.revision
   return {
     value: { requests, complete: scannedAll && omitted === 0, omitted_count: scannedAll ? omitted : null },
-    current: () => pending.revision === revision,
+    current: () => {
+      if (pending.revision === revision) return true
+      if (limit !== 128 || pending.size > 256) return false
+      // Native snapshots fence this session, not unrelated roots sharing the owner.
+      const current = [...pending.values()].filter((entry) => entry.info.sessionID === sid)
+      return current.length === observed.length && current.every((entry, index) => entry === observed[index])
+    },
   }
 }
 export function lookup<T extends Entry>(pending: Map<string, T>, sid: string, ref: Reference) {

@@ -16,6 +16,35 @@ const DECISIONS = new Set([
   "question.cancelled",
 ])
 
+export type ExecutionSnapshot = {
+  activity: "busy" | "retry" | "idle" | "unknown"
+  operation: null | {
+    instance_id: string
+    run_id: string
+    order: number
+    state: "running" | "succeeded" | "failed" | "cancelled" | "abandoned"
+    reason:
+      | "run_started"
+      | "response_completed"
+      | "run_failed"
+      | "response_truncated"
+      | "run_cancelled"
+      | "run_abandoned"
+    age_ms: number
+  }
+  pending: { kind: "permission" | "question"; request_id: string; occurrence_id: string }[]
+}
+
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/
+const PAIRS = new Set([
+  "running/run_started",
+  "succeeded/response_completed",
+  "failed/run_failed",
+  "failed/response_truncated",
+  "cancelled/run_cancelled",
+  "abandoned/run_abandoned",
+])
+
 export function nativeEventType(input: unknown) {
   const type = record(input)?.type
   if (typeof type === "string" && (LIFECYCLE.has(type) || type === "session.status" || DECISIONS.has(type))) return type
@@ -85,6 +114,75 @@ export function createNativeEventReporter(env: NodeJS.ProcessEnv = process.env, 
 
   return {
     instance,
+    execution(sessionID: string, input: ExecutionSnapshot, arrival = now(), valid?: () => boolean) {
+      if (disposed || !command || valid?.() === false) return
+      const session = sessions.get(sessionID)
+      if (!session || session.child || session.ended || !identifier(sessionID)) return
+      if (!["busy", "retry", "idle", "unknown"].includes(input.activity)) return
+      const operation = input.operation
+      if (
+        operation !== null &&
+        (!operation ||
+          !UUID.test(operation.instance_id) ||
+          !UUID.test(operation.run_id) ||
+          !Number.isSafeInteger(operation.order) ||
+          operation.order <= 0 ||
+          !PAIRS.has(`${operation.state}/${operation.reason}`) ||
+          !Number.isInteger(operation.age_ms) ||
+          operation.age_ms < 0 ||
+          operation.age_ms > 30_000)
+      )
+        return
+      if (!Array.isArray(input.pending) || input.pending.length > 128) return
+      const keys = new Set<string>()
+      for (const entry of input.pending) {
+        if (
+          !entry ||
+          (entry.kind !== "permission" && entry.kind !== "question") ||
+          !identifier(entry.request_id) ||
+          !UUID.test(entry.occurrence_id)
+        )
+          return
+        const key = JSON.stringify([entry.kind, entry.request_id])
+        if (keys.has(key)) return
+        keys.add(key)
+      }
+      if (sequence >= Number.MAX_SAFE_INTEGER) return
+      // Explicit projection keeps this wire closed even if native objects gain fields.
+      const payload =
+        JSON.stringify({
+          contract: "djinn.native-events.v2",
+          instance_id: instance,
+          session_id: sessionID,
+          sequence: ++sequence,
+          event: "session.execution",
+          activity: input.activity,
+          operation:
+            operation === null
+              ? null
+              : {
+                  instance_id: operation.instance_id,
+                  run_id: operation.run_id,
+                  order: operation.order,
+                  state: operation.state,
+                  reason: operation.reason,
+                  age_ms: operation.age_ms,
+                },
+          pending: input.pending.map((entry) => ({
+            kind: entry.kind,
+            request_id: entry.request_id,
+            occurrence_id: entry.occurrence_id,
+          })),
+        }) + "\n"
+      if (queue.length < 32)
+        queue.push({
+          payload,
+          session: sessionID,
+          time: arrival,
+          valid: () => !session.ended && !session.child && valid?.() !== false,
+        })
+      schedule()
+    },
     rootEligible(sessionID: string, input: unknown) {
       if (disposed || !command || !identifier(sessionID)) return false
       const info = record(input)

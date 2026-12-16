@@ -268,6 +268,7 @@ describe("private live attach", () => {
           ...owner,
           phase: "settled",
           outcome: mode === "complete" ? "completed" : mode === "stop" ? "cancelled" : "abandoned",
+          finish: mode === "complete" ? "stop" : undefined,
         })
         expect(events).toEqual([owner, settled])
         expect(ordinary.lifecycle.current(selection)).toBeUndefined()

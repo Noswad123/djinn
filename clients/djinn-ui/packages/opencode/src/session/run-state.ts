@@ -90,11 +90,12 @@ const layer = Layer.effect(
         owner: Runner.Owner,
         phase: RunLifecycle.Event["phase"],
         outcome?: RunLifecycle.Event["outcome"],
+        finish?: string,
       ) => {
         const event = data.owners.get(owner.runID)
         if (!event) return
         try {
-          lifecycle.publish({ ...event, phase, outcome })
+          lifecycle.publish({ ...event, phase, outcome, finish })
         } finally {
           if (phase === "settled") data.owners.delete(owner.runID)
         }
@@ -115,7 +116,12 @@ const layer = Layer.effect(
           publish(owner, "owned")
         },
         onSettled: (owner, exit, reason) => {
-          publish(owner, "settled", responseOutcome(owner, exit, reason))
+          publish(
+            owner,
+            "settled",
+            responseOutcome(owner, exit, reason),
+            Exit.isSuccess(exit) && exit.value.info.role === "assistant" ? exit.value.info.finish : undefined,
+          )
         },
         onIdle: Effect.gen(function* () {
           if (next.busy) return
