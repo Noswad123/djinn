@@ -135,12 +135,15 @@ fn plan(
         }
         let receipt: serde_json::Value =
             serde_json::from_slice(&bytes).context("invalid Homebrew tap receipt")?;
-        if !receipt["source"]["tap"]
-            .as_str()
-            .is_some_and(|tap| tap.eq_ignore_ascii_case("Noswad123/jamal-arcana"))
-        {
-            bail!("Homebrew installation is not from Noswad123/jamal-arcana; refusing to switch package source");
-        }
+        let formula = match receipt["source"]["tap"].as_str() {
+            Some(tap) if tap.eq_ignore_ascii_case("Noswad123/jamal-arcana") => {
+                "Noswad123/jamal-arcana/djinn"
+            }
+            Some(tap) if tap.eq_ignore_ascii_case("Noswad123/arcana") => "Noswad123/arcana/djinn",
+            _ => {
+                bail!("Homebrew installation is not from Noswad123/jamal-arcana or Noswad123/arcana; refusing to switch package source");
+            }
+        };
         let prefix = version
             .parent()
             .and_then(Path::parent)
@@ -152,7 +155,7 @@ fn plan(
         }
         return Ok(RepairPlan {
             program: brew,
-            args: ["reinstall", "--formula", "Noswad123/jamal-arcana/djinn"]
+            args: ["reinstall", "--formula", formula]
                 .map(OsString::from)
                 .to_vec(),
             cwd: prefix.to_path_buf(),
@@ -432,23 +435,83 @@ mod tests {
         assert!(plan(&selected, &executable, &source, None).is_err());
         fs::write(&brew, "never executed").unwrap();
         fs::set_permissions(&brew, fs::Permissions::from_mode(0o755)).unwrap();
-        let plan = plan(&selected, &executable, &source, None).unwrap();
-        assert_eq!(plan.program, brew);
-        assert_eq!(
-            plan.args,
-            ["reinstall", "--formula", "Noswad123/jamal-arcana/djinn"].map(OsString::from)
-        );
-        assert_eq!(
-            plan.ui,
-            fixture.0.join("brew/opt/djinn/libexec/bin/djinn-ui")
-        );
-        fs::write(&receipt, r#"{"source":{"tap":"other/source"}}"#).unwrap();
-        assert!(super::plan(&selected, &executable, &source, None)
-            .unwrap_err()
-            .to_string()
-            .contains("refusing to switch"));
+        // Planning is a dry run: this fixture's brew must never be executed.
+        for (tap, formula) in [
+            ("Noswad123/jamal-arcana", "Noswad123/jamal-arcana/djinn"),
+            ("noswad123/jamal-arcana", "Noswad123/jamal-arcana/djinn"),
+            ("nOsWaD123/JaMaL-ArCaNa", "Noswad123/jamal-arcana/djinn"),
+            ("Noswad123/arcana", "Noswad123/arcana/djinn"),
+            ("noswad123/arcana", "Noswad123/arcana/djinn"),
+            ("nOsWaD123/ArCaNa", "Noswad123/arcana/djinn"),
+        ] {
+            fs::write(
+                &receipt,
+                serde_json::json!({"source": {"tap": tap}}).to_string(),
+            )
+            .unwrap();
+            for relative in ["libexec/bin/djinn", "bin/djinn"] {
+                assert_eq!(
+                    plan(&selected, &version.join(relative), &source, None).unwrap(),
+                    RepairPlan {
+                        program: brew.clone(),
+                        args: ["reinstall", "--formula", formula]
+                            .map(OsString::from)
+                            .to_vec(),
+                        cwd: fixture.0.join("brew"),
+                        ui: fixture.0.join("brew/opt/djinn/libexec/bin/djinn-ui"),
+                        channel: "Homebrew",
+                    },
+                    "tap: {tap}, layout: {relative}"
+                );
+            }
+            assert!(plan(&selected, &version.join("other/djinn"), &source, None).is_err());
+        }
+        for tap in [
+            "other/source",
+            "other/arcana",
+            "other/jamal-arcana",
+            "Noswad123/arcana-extra",
+            "Noswad123/jamal-arcana-extra",
+            "Noswad123/arcana/djinn",
+            "Noswad123/jamal-arcana/djinn",
+            " Noswad123/arcana",
+            "Noswad123/jamal-arcana ",
+            "",
+        ] {
+            fs::write(
+                &receipt,
+                serde_json::json!({"source": {"tap": tap}}).to_string(),
+            )
+            .unwrap();
+            assert!(
+                plan(&selected, &executable, &source, None)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("refusing to switch"),
+                "tap: {tap}"
+            );
+        }
+        for malformed in [
+            "not JSON",
+            r#"{"source":{"tap":"Noswad123/arcana"}"#,
+            "null",
+            "[]",
+            "{}",
+            r#"{"tap":"Noswad123/arcana"}"#,
+            r#"{"source":null}"#,
+            r#"{"source":{"tap":null}}"#,
+            r#"{"source":{"tap":123}}"#,
+            r#"{"source":{"tap":["Noswad123/arcana"]}}"#,
+            r#"{"source":{"tap":{"name":"Noswad123/jamal-arcana"}}}"#,
+        ] {
+            fs::write(&receipt, malformed).unwrap();
+            assert!(
+                plan(&selected, &executable, &source, None).is_err(),
+                "receipt: {malformed}"
+            );
+        }
         fs::remove_file(receipt).unwrap();
-        assert!(super::plan(&selected, &executable, &source, None).is_err());
+        assert!(plan(&selected, &executable, &source, None).is_err());
     }
 
     #[test]
