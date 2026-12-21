@@ -16,9 +16,20 @@ package revision that contains this change:
 # In the updated Djinn checkout; requires Rust/Cargo and Bun.
 make install
 
-# For an installation managed by the updated Homebrew tap instead:
+# For an installation managed by the updated legacy Homebrew tap instead:
 brew reinstall Noswad123/jamal-arcana/djinn
+
+# After cutover, for an installation already using the new canonical tap:
+brew reinstall Noswad123/arcana/djinn
 ```
+
+The planned tap repository rename is `homebrew-jamal-arcana` to `homebrew-arcana`,
+with `Noswad123/arcana` canonical after cutover and `Noswad123/jamal-arcana` the
+legacy identity. This compatibility preparation can be published before the new
+tap exists; it does not itself publish the tap rename or establish that the new
+tap is available. During migration, use the identity recorded in the installed
+package's receipt; do not run both reinstall commands or switch taps as part of
+repair. Legacy receipts continue to select the legacy formula.
 
 Updating the checkout alone does not replace installed executables. Updating the
 Homebrew tap is also separate from reinstalling its selected formula. A local
@@ -67,10 +78,14 @@ successful report-generation exit as compatibility.
   runs `make install INSTALL_DIR=<derived-prefix>` from the trusted original
   checkout. The checkout must still exist, include the installer, and not be
   writable by other users.
-- Recognizes the supported Homebrew Cellar layout and the
-  `Noswad123/jamal-arcana` installation receipt, then invokes only
-  `brew reinstall --formula Noswad123/jamal-arcana/djinn`, with automatic Homebrew
-  updates disabled. It does not switch taps or reinstall unrelated packages.
+- Recognizes the supported Homebrew Cellar layout and an exact, case-insensitive
+  receipt tap identity of `Noswad123/jamal-arcana` or `Noswad123/arcana`. Legacy
+  receipts select `brew reinstall --formula Noswad123/jamal-arcana/djinn`; new
+  receipts select `brew reinstall --formula Noswad123/arcana/djinn`. Automatic
+  Homebrew updates are disabled. Unknown owners/taps, mismatched identities, and
+  malformed or missing receipts are rejected, never routed to a canonical-tap
+  fallback. Repair does not switch taps, change the selected installation source
+  or channel, or reinstall unrelated packages.
 - Verifies the newly published UI rather than the old running CLI's stale
   content-addressed sibling. Restart the CLI afterward to run the new CLI payload.
 - Rejects unsupported installation channels and ambiguous custom commands instead
