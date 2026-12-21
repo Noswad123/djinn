@@ -9,7 +9,7 @@ use crate::agent::roles::{resolve_agent_role_selection_from_config, AgentRoleSel
 use crate::agent::workspace::clean_unique_paths;
 use crate::cli_args::SessionInitArgs;
 use crate::config::native::{default_djinn_config_path, load_djinn_config_from_paths};
-use crate::model::resolution::resolve_agent_model_from_config;
+use crate::model::resolution::{selected_agent_model_from_config, UNRESOLVED_MODEL_LABEL};
 use crate::session::context::{discover_folder_session_context, SessionContextDiscoverReport};
 use crate::session::manifest::{read_folder_session_manifest, toml_string};
 use crate::session::reference::resolve_session_dir;
@@ -28,7 +28,7 @@ pub(crate) struct SessionInitReport {
     pub(crate) turns_dir: String,
     pub(crate) profile: String,
     pub(crate) agent: Option<String>,
-    pub(crate) model: String,
+    pub(crate) model: Option<String>,
     pub(crate) workspace: String,
     pub(crate) repo_link: Option<SessionRepoLinkReport>,
     #[serde(rename = "ui")]
@@ -64,7 +64,10 @@ pub(crate) fn session_init(args: SessionInitArgs) -> Result<()> {
         if let Some(agent) = &report.agent {
             println!("  agent: {agent}");
         }
-        println!("  model: {}", report.model);
+        println!(
+            "  model: {}",
+            report.model.as_deref().unwrap_or(UNRESOLVED_MODEL_LABEL)
+        );
         println!("  workspace: {}", report.workspace);
         if let Some(repo_link) = &report.repo_link {
             println!("  repo link: {} -> {}", repo_link.path, repo_link.target);
@@ -114,18 +117,24 @@ pub(crate) fn initialize_folder_session_with_ui(
         default_djinn_config_path(),
         workspace.join(".djinn.json"),
     ]))?;
+    let existing_manifest = read_folder_session_manifest(&session_dir)?;
+    let requested_model = args.model.clone().or_else(|| {
+        existing_manifest
+            .as_ref()
+            .and_then(|manifest| manifest.model.clone())
+    });
     let selection = resolve_agent_role_selection_from_config(
         &config_report.effective,
         args.agent.clone(),
         &args.profile,
-        args.model.clone(),
+        requested_model,
     )?;
-    let model = resolve_agent_model_from_config(
+    let model = selected_agent_model_from_config(
         selection.model.clone(),
         &config_report.effective,
         &selection.profile,
     );
-    validate_session_init_identity(&session_dir, args, &workspace, &selection, &model)?;
+    validate_session_init_identity(&session_dir, args, &workspace, &selection, model.as_deref())?;
 
     let mut created = Vec::new();
     let mut skipped = Vec::new();
@@ -157,7 +166,7 @@ pub(crate) fn initialize_folder_session_with_ui(
     let manifest_path = session_dir.join("djinn.toml");
     let manifest = render_session_manifest(
         &selection,
-        &model,
+        model.as_deref(),
         &workspace,
         repo_link.as_ref(),
         &config_report.checked_paths,
@@ -225,7 +234,7 @@ fn validate_session_init_identity(
     args: &SessionInitArgs,
     workspace: &Path,
     selection: &AgentRoleSelection,
-    model: &str,
+    model: Option<&str>,
 ) -> Result<()> {
     if args.force {
         return Ok(());
@@ -246,12 +255,7 @@ fn validate_session_init_identity(
         existing.agent.as_deref(),
         selection.agent_name.as_deref(),
     );
-    push_session_init_conflict(
-        &mut conflicts,
-        "model",
-        existing.model.as_deref(),
-        Some(model),
-    );
+    push_session_init_conflict(&mut conflicts, "model", existing.model.as_deref(), model);
     push_session_init_conflict(
         &mut conflicts,
         "workspace",
@@ -422,7 +426,7 @@ pub(crate) fn create_dir_symlink(_target: &Path, _link: &Path) -> Result<()> {
 
 fn render_session_manifest(
     selection: &AgentRoleSelection,
-    model: &str,
+    model: Option<&str>,
     workspace: &Path,
     repo_link: Option<&SessionRepoLinkReport>,
     config_sources: &[String],
@@ -437,7 +441,9 @@ fn render_session_manifest(
     if let Some(agent_name) = &selection.agent_name {
         output.push_str(&format!("agent = {}\n", toml_string(agent_name)?));
     }
-    output.push_str(&format!("model = {}\n", toml_string(model)?));
+    if let Some(model) = model {
+        output.push_str(&format!("model = {}\n", toml_string(model)?));
+    }
     output.push_str(&format!(
         "workspace = {}\n\n",
         toml_string(&workspace.display().to_string())?
@@ -469,6 +475,44 @@ mod tests {
     use std::sync::{Arc, Mutex};
 
     use crate::ui::{UiSessionCreateRecord, UiSessionListRecord};
+
+    #[test]
+    fn session_init_manifest_omits_unselected_model() {
+        let selection = resolve_agent_role_selection_from_config(
+            &crate::config::model::DjinnConfig::default(),
+            None,
+            "default",
+            None,
+        )
+        .unwrap();
+        let manifest =
+            render_session_manifest(&selection, None, Path::new("/workspace"), None, &[]).unwrap();
+        assert!(!manifest.lines().any(|line| line.starts_with("model =")));
+        assert!(!manifest.contains("gpt-4o-mini"));
+        assert!(!manifest.contains(UNRESOLVED_MODEL_LABEL));
+    }
+
+    #[test]
+    fn session_init_manifest_retains_explicit_gpt_mini() {
+        let config = crate::config::model::DjinnConfig::default();
+        let selection = resolve_agent_role_selection_from_config(
+            &config,
+            None,
+            "default",
+            Some("gpt-4o-mini".to_string()),
+        )
+        .unwrap();
+        let model = selected_agent_model_from_config(selection.model.clone(), &config, "default");
+        let manifest = render_session_manifest(
+            &selection,
+            model.as_deref(),
+            Path::new("/workspace"),
+            None,
+            &[],
+        )
+        .unwrap();
+        assert!(manifest.contains("model = \"gpt-4o-mini\""));
+    }
 
     #[derive(Clone)]
     struct TestUiBackend {
@@ -543,6 +587,22 @@ mod tests {
         };
         initialize_folder_session(&args).unwrap();
         initialize_folder_session(&args).unwrap();
+
+        let retained = initialize_folder_session(&SessionInitArgs {
+            dir: dir.clone(),
+            link_repo: Some(repo.clone()),
+            no_discover_context: false,
+            profile: "default".to_string(),
+            agent: None,
+            model: None,
+            force: true,
+            json: false,
+        })
+        .unwrap();
+        assert_eq!(retained.model.as_deref(), Some("same-model"));
+        assert!(fs::read_to_string(dir.join("djinn.toml"))
+            .unwrap()
+            .contains("model = \"same-model\""));
 
         let conflicting = SessionInitArgs {
             model: Some("different-model".to_string()),

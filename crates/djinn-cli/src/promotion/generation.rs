@@ -8,9 +8,10 @@ use serde::Serialize;
 
 use crate::agent::roles::resolve_agent_role_selection_from_config;
 use crate::agent::workspace::{load_djinn_config_for_workspace, resolve_agent_workspace};
+use crate::auth::execution::ResolvedNativeModel;
 use crate::cli_args::SessionRunArgs;
 use crate::model::completion::resolve_openai_client;
-use crate::model::resolution::{is_copilot_model, resolve_agent_model_from_config};
+use crate::model::resolution::{is_copilot_model, selected_agent_model_from_config};
 use crate::promotion::candidate::{candidate_string_value, parse_promotion_candidate};
 use crate::session::manifest::{
     session_manifest_workspace_path, toml_string, FolderSessionManifest,
@@ -160,7 +161,7 @@ pub(crate) fn generate_promotion_candidates(
             dry_run: true,
             session_dir: session_dir.display().to_string(),
             promotion_type,
-            model: Some(model),
+            model,
             source_packet_path: source_packet_path.display().to_string(),
             prompt_path: Some(prompt_path.display().to_string()),
             response_path: None,
@@ -171,6 +172,11 @@ pub(crate) fn generate_promotion_candidates(
         });
     }
 
+    let model = crate::auth::execution::resolve_native_model(
+        model,
+        options.api_key.clone(),
+        options.base_url.clone(),
+    )?;
     let response = complete_promotion_candidate_model(
         &prompt,
         model.clone(),
@@ -198,7 +204,7 @@ pub(crate) fn generate_promotion_candidates(
         dry_run: false,
         session_dir: session_dir.display().to_string(),
         promotion_type,
-        model: Some(model),
+        model: Some(model.model),
         source_packet_path: source_packet_path.display().to_string(),
         prompt_path: Some(prompt_path.display().to_string()),
         response_path: Some(response_path.display().to_string()),
@@ -273,7 +279,7 @@ pub(crate) fn session_run_promotion(
 fn resolve_promotion_generation_profile_model(
     options: &PromotionCandidateGenerationOptions,
     manifest: &FolderSessionManifest,
-) -> Result<(String, String)> {
+) -> Result<(String, Option<String>)> {
     let workspace = session_manifest_workspace_path(Some(manifest))
         .unwrap_or(env::current_dir().context("resolving current workspace")?);
     let workspace = resolve_agent_workspace(Some(workspace))?;
@@ -294,13 +300,13 @@ fn resolve_promotion_generation_profile_model(
     )?;
     let profile = selection.profile;
     let model =
-        resolve_agent_model_from_config(selection.model, &config_report.effective, &profile);
+        selected_agent_model_from_config(selection.model, &config_report.effective, &profile);
     Ok((profile, model))
 }
 
 fn complete_promotion_candidate_model(
     prompt: &str,
-    model: String,
+    model: ResolvedNativeModel,
     api_key: Option<String>,
     base_url: Option<String>,
     profile: &str,
@@ -321,7 +327,10 @@ fn complete_promotion_candidate_model(
             tool_calls: Vec::new(),
         },
     ];
-    let client: Box<dyn ModelClient> = if is_copilot_model(&model) {
+    let ResolvedNativeModel { model, client } = model;
+    let client: Box<dyn ModelClient> = if let Some(client) = client {
+        Box::new(client)
+    } else if is_copilot_model(&model) {
         Box::new(crate::auth::execution::live_copilot_client(
             api_key, base_url,
         )?)

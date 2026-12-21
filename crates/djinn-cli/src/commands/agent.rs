@@ -25,8 +25,8 @@ use crate::cli_args::{
 use crate::commands::agent_ask::legacy_agent_ask;
 use crate::config::native::effective_djinn_config;
 use crate::model::resolution::{
-    agent_model_options, agent_profile_options, resolve_agent_model,
-    resolve_agent_model_from_config, resolve_agent_profile,
+    agent_model_options, agent_profile_options, resolve_agent_profile,
+    selected_agent_model_from_config, UNRESOLVED_MODEL_LABEL,
 };
 use crate::ui::run_top_level_ui_mode;
 use crate::util::text::output_format;
@@ -132,7 +132,9 @@ pub(crate) fn agents_show(args: AgentsShowArgs) -> Result<()> {
 
 pub(crate) fn agent_config_list(args: AgentConfigListArgs) -> Result<()> {
     let current_profile = resolve_agent_profile(&args.profile)?;
-    let current_model = resolve_agent_model(args.model, &current_profile)?;
+    let config = effective_djinn_config()?;
+    let current_model = selected_agent_model_from_config(args.model, &config, &current_profile)
+        .unwrap_or_else(|| UNRESOLVED_MODEL_LABEL.to_string());
     let profiles = agent_profile_options(&current_profile)?;
     let models = agent_model_options(&current_model)?;
     print!(
@@ -168,7 +170,9 @@ fn resolve_agent_effective_config(
     let selection = resolve_agent_role_selection_from_config(&config, agent, &profile, model)?;
     let profile = selection.profile;
     let workspace = resolve_agent_workspace(workspace)?;
-    let model = resolve_agent_model_from_config(selection.model, &config, &profile);
+    // Inspection stays offline; this string is presentation-only, never a request model.
+    let model = selected_agent_model_from_config(selection.model, &config, &profile)
+        .unwrap_or_else(|| UNRESOLVED_MODEL_LABEL.to_string());
     agent_effective_config_from_parts(
         workspace,
         profile,

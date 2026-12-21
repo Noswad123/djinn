@@ -27,6 +27,8 @@ use crate::model::resolution::{
 };
 use openai::{OpenCodeOpenAiAuthCredential as Credential, OpenCodeOpenAiOAuthCredential as OAuth};
 
+mod catalog;
+
 const FILE_LIMIT: usize = 1024 * 1024;
 const RESPONSE_LIMIT: usize = 128 * 1024;
 const NETWORK_TIMEOUT: Duration = Duration::from_secs(20);
@@ -427,28 +429,19 @@ async fn resolve_with(
             client: Box::new(live_copilot_with(paths, env)?),
         });
     }
-    let (credential, source) = openai_credential(&config, paths, env).await?;
-    let route = match &credential {
-        Credential::ApiKey(_) => "openai/chat-completions",
-        Credential::OAuth(_) => "openai/codex-responses",
-    };
-    if let Credential::OAuth(oauth) = credential {
-        if model.is_none() {
-            bail!("OpenAI OAuth requires a configured Codex-compatible model; set DJINN_AGENT_MODEL or pass --model");
-        }
-        if !openai::oauth_access_token_is_current(&oauth) {
-            let path = source.ok_or_else(|| anyhow!("inline OpenAI OAuth is expired; reauthenticate separately with djinn auth login or use an auth file"))?;
-            refresh(&path, &oauth, env).await?;
-        }
-    }
     // Capture only explicitly selected process overrides, never a credential-file
     // snapshot. Each request resolves the canonical store again.
-    let client = live_openai_with(paths, config, env)?;
+    let mut client = live_openai_with(paths, config, env)?;
+    let missing_model = model.is_none();
+    let (mut model, route) = client.resolve_model(model).await?;
+    if missing_model && route == "openai/chat-completions" {
+        model = resolve_model_alias(&model, &merged)?;
+        if let Some(binding) = &mut client.implicit_binding {
+            binding.model = model.clone();
+        }
+    }
     Ok(ResolvedExecution {
-        model: match model {
-            Some(model) => model,
-            None => resolve_model_alias("gpt-4o-mini", &merged)?,
-        },
+        model,
         client: Box::new(client),
         route,
     })
@@ -487,6 +480,7 @@ fn live_openai_with(
         paths: paths.clone(),
         config,
         overrides,
+        implicit_binding: None,
     })
 }
 
@@ -514,10 +508,65 @@ pub(crate) fn live_openai_client(
     Ok(client)
 }
 
+/// Native selection is already resolved by the caller; explicit choices are opaque.
+#[derive(Clone)]
+pub(crate) struct ResolvedNativeModel {
+    pub model: String,
+    pub client: Option<LiveOpenAiClient>,
+}
+
+pub(crate) fn resolve_native_model(
+    selected: Option<String>,
+    api_key: Option<String>,
+    base_url: Option<String>,
+) -> Result<ResolvedNativeModel> {
+    if let Some(model) = selected {
+        return Ok(ResolvedNativeModel {
+            model,
+            client: None,
+        });
+    }
+    let mut client = live_openai_client(api_key, base_url)?;
+    let (model, _) = blocking_auth(client.resolve_model(None))?;
+    Ok(ResolvedNativeModel {
+        model,
+        client: Some(client),
+    })
+}
+
+#[derive(Clone)]
 pub(crate) struct LiveOpenAiClient {
     paths: Paths,
     config: DjinnConfig,
     overrides: BTreeMap<String, String>,
+    implicit_binding: Option<ImplicitModelBinding>,
+}
+
+#[derive(Clone, PartialEq)]
+enum CredentialIdentity {
+    ApiKey([u8; 32]),
+    OAuthAccount(String),
+    OAuthAccess([u8; 32]),
+}
+
+impl CredentialIdentity {
+    fn from_credential(credential: &Credential) -> Self {
+        match credential {
+            Credential::ApiKey(key) => Self::ApiKey(Sha256::digest(key.as_bytes()).into()),
+            Credential::OAuth(oauth) => match &oauth.account_id {
+                Some(account) => Self::OAuthAccount(account.clone()),
+                // Without an account ID, token continuity is the only identity
+                // we can confirm. Never retain or report the token itself here.
+                None => Self::OAuthAccess(Sha256::digest(oauth.access.as_bytes()).into()),
+            },
+        }
+    }
+}
+
+#[derive(Clone)]
+struct ImplicitModelBinding {
+    model: String,
+    identity: CredentialIdentity,
 }
 
 #[derive(Clone)]
@@ -590,6 +639,60 @@ impl Call {
 }
 
 impl LiveOpenAiClient {
+    async fn resolve_model(&mut self, selected: Option<String>) -> Result<(String, &'static str)> {
+        let env = |name: &str| Ok(self.overrides.get(name).cloned());
+        let (mut credential, source) = openai_credential(&self.config, &self.paths, &env).await?;
+        if let Credential::OAuth(oauth) = &credential {
+            if !openai::oauth_access_token_is_current(oauth) {
+                let path = source.as_deref().ok_or_else(|| {
+                    anyhow!("inline OpenAI OAuth is expired; reauthenticate separately with djinn auth login or use an auth file")
+                })?;
+                credential = refresh_inner(path, oauth, &env, false).await?;
+            }
+        }
+        let implicit = selected.is_none();
+        let identity = CredentialIdentity::from_credential(&credential);
+        let (model, route) = match credential {
+            Credential::ApiKey(_) => (
+                selected.unwrap_or_else(|| "gpt-4o-mini".into()),
+                "openai/chat-completions",
+            ),
+            Credential::OAuth(oauth) => {
+                let model = match selected {
+                    Some(model) => model,
+                    None => {
+                        let endpoint = self
+                            .overrides
+                            .get("DJINN_CODEX_API_ENDPOINT")
+                            .map(String::as_str)
+                            .unwrap_or(openai::OPENCODE_OPENAI_CODEX_API_ENDPOINT);
+                        catalog::default_model(endpoint, &oauth).await?
+                    }
+                };
+                (model, "openai/codex-responses")
+            }
+        };
+        self.implicit_binding = implicit.then(|| ImplicitModelBinding {
+            model: model.clone(),
+            identity,
+        });
+        Ok((model, route))
+    }
+
+    fn validate_binding(&self, call: &Call, credential: &Credential) -> Result<()> {
+        if let Some(binding) = &self.implicit_binding {
+            let request = match call {
+                Call::Complete(request) | Call::Execution(request, _) => request,
+            };
+            if request.model != binding.model
+                || CredentialIdentity::from_credential(credential) != binding.identity
+            {
+                bail!("implicit model selection no longer matches the model or authentication identity; resolve the model again with the current account or select an explicit model before retrying");
+            }
+        }
+        Ok(())
+    }
+
     fn client(&self, credential: Credential) -> Box<dyn ModelClient> {
         match credential {
             Credential::ApiKey(key) => Box::new(OpenAiClient::with_base_url(
@@ -623,6 +726,7 @@ impl LiveOpenAiClient {
                 credential = refresh_inner(path, oauth, &env, false).await?;
             }
         }
+        self.validate_binding(&call, &credential)?;
         let result = call
             .clone()
             .send(self.client(credential.clone()).as_ref(), model_dispatched)
@@ -634,6 +738,7 @@ impl LiveOpenAiClient {
             if let (Credential::OAuth(oauth), Some(path)) = (credential, source) {
                 call.check_deadline()?;
                 let newer = refresh_inner(&path, &oauth, &env, true).await?;
+                self.validate_binding(&call, &newer)?;
                 return call
                     .send(self.client(newer).as_ref(), model_dispatched)
                     .await;
@@ -1022,15 +1127,28 @@ pub(super) fn atomic_write(path: &Path, value: &Value) -> Result<()> {
 }
 
 fn blocking_auth<T>(future: impl std::future::Future<Output = Result<T>>) -> Result<T> {
+    blocking_auth_with_timeout(future, Duration::from_secs(50))
+}
+
+fn blocking_auth_with_timeout<T>(
+    future: impl std::future::Future<Output = Result<T>>,
+    timeout: Duration,
+) -> Result<T> {
     if tokio::runtime::Handle::try_current().is_ok() {
         bail!("synchronous auth store operation cannot run inside an active Tokio runtime; use the async resolver or authenticate separately");
     }
-    tokio::runtime::Builder::new_current_thread().enable_all().build()
-        .map_err(|_| anyhow!("cannot initialize bounded auth runtime"))?
-        .block_on(async {
-            tokio::time::timeout(Duration::from_secs(50), future).await
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|_| anyhow!("cannot initialize bounded auth runtime"))?;
+    let result = runtime.block_on(async {
+            tokio::time::timeout(timeout, future).await
                 .map_err(|_| anyhow!("auth store operation timed out; reauthenticate or reconcile an uncertain refresh before retrying"))?
-        })
+        });
+    // DNS and other already-running blocking work cannot be cancelled. Do not
+    // let runtime destruction extend the caller's auth/catalog deadline.
+    runtime.shutdown_background();
+    result
 }
 
 /// Explicit native login replaces only OpenAI, under the same lock as async refresh.
@@ -1097,6 +1215,7 @@ fn refresh_hash(refresh: &str) -> String {
     format!("{:x}", Sha256::digest(refresh.as_bytes()))
 }
 
+#[cfg(test)]
 async fn refresh(path: &Path, expected: &OAuth, env: Environment<'_>) -> Result<OAuth> {
     match refresh_inner(path, expected, env, false).await? {
         Credential::OAuth(oauth) => Ok(oauth),
@@ -1442,8 +1561,12 @@ mod tests {
         }
     }
     fn store(oauth: &OAuth) -> Value {
-        json!({"openai": {"type":"oauth", "access":oauth.access, "refresh":oauth.refresh,
-            "expires":oauth.expires, "accountId":oauth.account_id}, "other":{"key":"preserved"}})
+        let mut value = json!({"openai": {"type":"oauth", "access":oauth.access, "refresh":oauth.refresh,
+            "expires":oauth.expires}, "other":{"key":"preserved"}});
+        if let Some(account_id) = &oauth.account_id {
+            value["openai"]["accountId"] = json!(account_id);
+        }
+        value
     }
     fn write(path: &Path, value: &Value) {
         fs::write(path, value.to_string()).unwrap();
@@ -1463,9 +1586,18 @@ mod tests {
 
     fn mock_sequence(
         responses: Vec<(u16, String)>,
-        mut inspect: impl FnMut(usize, &str) + Send + 'static,
+        inspect: impl FnMut(usize, &str) + Send + 'static,
     ) -> (String, std::thread::JoinHandle<()>) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        mock_on(listener, responses, String::new(), inspect)
+    }
+
+    fn mock_on(
+        listener: TcpListener,
+        responses: Vec<(u16, String)>,
+        headers: String,
+        mut inspect: impl FnMut(usize, &str) + Send + 'static,
+    ) -> (String, std::thread::JoinHandle<()>) {
         let url = format!("http://{}", listener.local_addr().unwrap());
         listener.set_nonblocking(true).unwrap();
         let server = std::thread::spawn(move || {
@@ -1515,7 +1647,7 @@ mod tests {
                 inspect(index, &String::from_utf8(request).unwrap());
                 let _ = write!(
                 stream,
-                "HTTP/1.1 {status} Test\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                "HTTP/1.1 {status} Test\r\nContent-Length: {}\r\n{headers}Connection: close\r\n\r\n{body}",
                 body.len()
             );
             }
@@ -1796,6 +1928,30 @@ mod tests {
     }
 
     #[test]
+    fn oauth_fixture_omits_absent_account_id_without_changing_present_account() {
+        let mut oauth = expired();
+        assert_eq!(
+            store(&oauth).to_string(),
+            json!({
+                "openai":{"type":"oauth", "access":oauth.access, "refresh":oauth.refresh,
+                    "expires":oauth.expires, "accountId":oauth.account_id},
+                "other":{"key":"preserved"}
+            })
+            .to_string()
+        );
+        oauth.account_id = None;
+        let value = store(&oauth);
+        assert!(!value["openai"]
+            .as_object()
+            .unwrap()
+            .contains_key("accountId"));
+        assert_eq!(
+            parse_credential(&value.to_string()).unwrap(),
+            Some(Credential::OAuth(oauth))
+        );
+    }
+
+    #[test]
     fn api_key_default_can_use_an_alias_without_creating_an_oauth_default() {
         let fixture = Fixture::new();
         let paths = fixture.paths();
@@ -1816,15 +1972,46 @@ mod tests {
         let mut active = expired();
         active.expires = i64::MAX;
         let content = store(&active).to_string();
-        let error = run(resolve_with(
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let (url, server) = mock_on(
+            listener.try_clone().unwrap(),
+            vec![(
+                200,
+                json!({"models":[{
+                    "slug":"oauth-catalog-default", "priority":0, "visibility":"list"
+                }]})
+                .to_string(),
+            )],
+            String::new(),
+            |_, request| {
+                assert!(request.starts_with(&format!(
+                    "GET /models?client_version={} HTTP/1.1\r\n",
+                    env!("CARGO_PKG_VERSION")
+                )));
+                let headers = request.to_ascii_lowercase();
+                assert!(headers.contains("authorization: bearer old-access\r\n"));
+                assert!(headers.contains("chatgpt-account-id: fixture-account\r\n"));
+            },
+        );
+        let endpoint = format!("{url}/responses");
+        let resolved = run(resolve_with(
             None,
             &paths,
-            &vars(&[("OPENCODE_AUTH_CONTENT", &content)]),
+            &vars(&[
+                ("OPENCODE_AUTH_CONTENT", &content),
+                ("DJINN_CODEX_API_ENDPOINT", &endpoint),
+            ]),
         ))
-        .err()
-        .unwrap()
-        .to_string();
-        assert!(error.contains("requires a configured Codex-compatible model"));
+        .unwrap();
+        server.join().unwrap();
+        assert_eq!(resolved.model, "oauth-catalog-default");
+        assert_ne!(resolved.model, "openai/default-api-id");
+        assert_eq!(resolved.route, "openai/codex-responses");
+        assert_eq!(
+            listener.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
     }
 
     #[test]
@@ -1912,22 +2099,33 @@ mod tests {
     }
 
     #[test]
-    fn oauth_requires_model_and_expired_inline_requires_separate_login() {
+    fn expired_inline_requires_separate_login_with_or_without_model() {
         let fixture = Fixture::new();
         let paths = fixture.paths();
         let content = store(&expired()).to_string();
-        let env = vars(&[("OPENCODE_AUTH_CONTENT", &content)]);
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let endpoint = format!("http://{}/responses", listener.local_addr().unwrap());
+        let env = vars(&[
+            ("OPENCODE_AUTH_CONTENT", &content),
+            ("DJINN_CODEX_API_ENDPOINT", &endpoint),
+        ]);
         let error = run(resolve_with(None, &paths, &env))
             .err()
             .unwrap()
             .to_string();
-        assert!(error.contains("model"));
+        assert!(error.contains("inline OpenAI OAuth is expired"));
+        assert!(error.contains("reauthenticate separately"));
         let error = run(resolve_with(Some("gpt-5-codex".into()), &paths, &env))
             .err()
             .unwrap()
             .to_string();
         assert!(error.contains("reauthenticate separately"));
         let mut active = expired();
+        assert_eq!(
+            listener.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
         active.expires = i64::MAX;
         let content = store(&active).to_string();
         assert_eq!(
@@ -1940,6 +2138,507 @@ mod tests {
             .model,
             "gpt-5-codex"
         );
+    }
+
+    #[test]
+    fn native_explicit_model_bypasses_auth_and_catalog_exactly() {
+        // These return even inside a runtime, where blocking_auth would fail.
+        run(async {
+            for model in ["gpt-4o-mini", "copilot/selected", " openai/exact ", ""] {
+                let resolved =
+                    resolve_native_model(Some(model.into()), None, Some("invalid".into())).unwrap();
+                assert_eq!(resolved.model, model);
+                assert!(resolved.client.is_none());
+            }
+        });
+    }
+
+    #[test]
+    fn default_api_key_route_ignores_oauth_and_catalog_endpoint() {
+        let fixture = Fixture::new();
+        let paths = fixture.paths();
+        let env = vars(&[
+            ("OPENAI_API_KEY", "fixture-key"),
+            ("OPENCODE_AUTH_CONTENT", "invalid-unused-oauth"),
+            ("DJINN_CODEX_API_ENDPOINT", "invalid-unused-endpoint"),
+        ]);
+        let resolved = run(resolve_with(None, &paths, &env)).unwrap();
+        assert_eq!(resolved.model, "gpt-4o-mini");
+        assert_eq!(resolved.route, "openai/chat-completions");
+    }
+
+    #[test]
+    fn structured_oauth_default_catalog_to_post_allows_same_account_token_rotation() {
+        let fixture = Fixture::new();
+        let paths = fixture.paths();
+        // Catalog slugs are exact API IDs, never reinterpreted as local aliases.
+        write(
+            &paths.opencode[0],
+            &json!({"provider":{"openai":{"models":{
+                "catalog-model":{"id":"wrong-alias"}
+            }}}}),
+        );
+        let mut oauth = expired();
+        oauth.expires = i64::MAX;
+        write(&paths.stores[0], &store(&oauth));
+        let auth_path = paths.stores[0].clone();
+        let (url, server) = mock_sequence(
+            vec![(200, json!({"models":[{
+                "slug":"catalog-model", "priority":0, "visibility":"list", "supported_in_api":false
+            }]})
+            .to_string()), (200, completed())],
+            move |index, request| {
+                let headers = request.to_ascii_lowercase();
+                assert!(headers.contains("chatgpt-account-id: fixture-account\r\n"));
+                assert!(headers.contains("originator: opencode\r\n"));
+                if index == 1 {
+                    assert!(request.starts_with("POST /backend-api/codex/responses HTTP/1.1\r\n"));
+                    assert!(headers.contains("authorization: bearer rotated-access\r\n"));
+                    let body: Value =
+                        serde_json::from_str(request.split_once("\r\n\r\n").unwrap().1).unwrap();
+                    assert_eq!(body["model"], "catalog-model");
+                    return;
+                }
+                assert!(request.starts_with(&format!(
+                    "GET /backend-api/codex/models?client_version={} HTTP/1.1\r\n",
+                    env!("CARGO_PKG_VERSION")
+                )));
+                assert!(headers.contains("authorization: bearer old-access\r\n"));
+                assert!(headers.contains("chatgpt-account-id: fixture-account\r\n"));
+                assert!(headers.contains("accept: application/json\r\n"));
+                assert!(headers.contains("originator: opencode\r\n"));
+                assert!(headers.contains(&format!(
+                    "user-agent: djinn/{}\r\n",
+                    env!("CARGO_PKG_VERSION")
+                )));
+                assert!(headers.contains(&format!("version: {}\r\n", env!("CARGO_PKG_VERSION"))));
+                assert!(!headers.contains("old-refresh"));
+                // Hold the catalog response until the canonical token has rotated.
+                oauth.access = "rotated-access".into();
+                write(&auth_path, &store(&oauth));
+            },
+        );
+        let endpoint = format!("{url}/backend-api/codex/responses");
+        let resolved = run(resolve_with(
+            None,
+            &paths,
+            &vars(&[("DJINN_CODEX_API_ENDPOINT", &endpoint)]),
+        ))
+        .unwrap();
+        assert_eq!(resolved.model, "catalog-model");
+        assert_eq!(resolved.route, "openai/codex-responses");
+        assert_eq!(
+            run(resolved.client.complete_execution_until(
+                ModelRequest {
+                    model: resolved.model,
+                    ..request()
+                },
+                tokio::time::Instant::now() + Duration::from_secs(2)
+            ))
+            .unwrap()
+            .text,
+            "ok"
+        );
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn held_catalog_account_or_family_change_never_posts() {
+        for replacement_kind in ["api", "other-account", "unknown-account-token"] {
+            let fixture = Fixture::new();
+            let paths = fixture.paths();
+            let mut oauth = expired();
+            oauth.expires = i64::MAX;
+            if replacement_kind == "unknown-account-token" {
+                oauth.account_id = None;
+            }
+            write(&paths.stores[0], &store(&oauth));
+            let replacement = if replacement_kind == "api" {
+                json!({"openai":{"type":"api","key":"replacement-key"}})
+            } else {
+                oauth.access = "replacement-access".into();
+                if replacement_kind == "other-account" {
+                    oauth.account_id = Some("account-B".into());
+                }
+                store(&oauth)
+            };
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            listener.set_nonblocking(true).unwrap();
+            let auth_path = paths.stores[0].clone();
+            let (url, server) = mock_on(
+                listener.try_clone().unwrap(),
+                vec![(
+                    200,
+                    json!({"models":[{
+                        "slug":"gpt-codex", "priority":0, "visibility":"list"
+                    }]})
+                    .to_string(),
+                )],
+                String::new(),
+                move |_, request| {
+                    assert!(request.starts_with("GET /models?"));
+                    assert!(request
+                        .to_ascii_lowercase()
+                        .contains("authorization: bearer old-access\r\n"));
+                    // Replace auth while GET is held, before its catalog is returned.
+                    write(&auth_path, &replacement);
+                },
+            );
+            let endpoint = format!("{url}/responses");
+            let resolved = run(resolve_with(
+                None,
+                &paths,
+                &vars(&[
+                    ("DJINN_CODEX_API_ENDPOINT", &endpoint),
+                    ("OPENAI_BASE_URL", &url),
+                ]),
+            ))
+            .unwrap();
+            server.join().unwrap();
+            let error = run(resolved.client.complete_execution_until(
+                ModelRequest {
+                    model: resolved.model,
+                    ..request()
+                },
+                tokio::time::Instant::now() + Duration::from_secs(2),
+            ))
+            .err()
+            .unwrap();
+            assert!(error
+                .to_string()
+                .contains("implicit model selection no longer matches"));
+            assert!(!error.is::<djinn_agent::ExecutionIndeterminate>());
+            assert_eq!(
+                listener.accept().unwrap_err().kind(),
+                std::io::ErrorKind::WouldBlock
+            );
+        }
+    }
+
+    #[test]
+    fn implicit_binding_rejects_model_changes_and_api_key_identity_changes() {
+        let fixture = Fixture::new();
+        let paths = fixture.paths();
+        write(
+            &paths.stores[0],
+            &json!({"openai":{"type":"api","key":"first-key"}}),
+        );
+        let mut client = live_openai_with(&paths, DjinnConfig::default(), &vars(&[])).unwrap();
+        run(client.resolve_model(None)).unwrap();
+        let error = client
+            .validate_binding(
+                &Call::Complete(request()),
+                &Credential::ApiKey("first-key".into()),
+            )
+            .unwrap_err();
+        assert!(error.to_string().contains("implicit model selection"));
+        let call = Call::Complete(ModelRequest {
+            model: "gpt-4o-mini".into(),
+            ..request()
+        });
+        assert!(client
+            .validate_binding(&call, &Credential::ApiKey("first-key".into()))
+            .is_ok());
+        assert!(client
+            .validate_binding(&call, &Credential::ApiKey("other-key".into()))
+            .is_err());
+        assert!(client
+            .validate_binding(&call, &Credential::OAuth(expired()))
+            .is_err());
+    }
+
+    #[test]
+    fn implicit_binding_rechecked_after_token_rejection_before_retry() {
+        for changed in [false, true] {
+            let fixture = Fixture::new();
+            let paths = fixture.paths();
+            let mut oauth = expired();
+            oauth.expires = i64::MAX;
+            write(&paths.stores[0], &store(&oauth));
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            listener.set_nonblocking(true).unwrap();
+            let auth_path = paths.stores[0].clone();
+            let mut responses = vec![
+                (
+                    200,
+                    json!({"models":[{"slug":"gpt-codex","priority":0,"visibility":"list"}]})
+                        .to_string(),
+                ),
+                (401, json!({"error":{"code":"token_expired"}}).to_string()),
+            ];
+            if !changed {
+                responses.push((200, completed()));
+            }
+            let (url, server) = mock_on(
+                listener.try_clone().unwrap(),
+                responses,
+                String::new(),
+                move |index, request| {
+                    if index == 1 {
+                        // Existing refresh_inner must observe this newer credential,
+                        // not refresh a token owned by the previous login.
+                        oauth.access = "new-access".into();
+                        oauth.refresh = "new-refresh".into();
+                        if changed {
+                            oauth.account_id = Some("account-B".into());
+                        }
+                        write(&auth_path, &store(&oauth));
+                    }
+                    if index == 2 {
+                        assert!(request
+                            .to_ascii_lowercase()
+                            .contains("authorization: bearer new-access\r\n"));
+                    }
+                },
+            );
+            let endpoint = format!("{url}/responses");
+            let resolved = run(resolve_with(
+                None,
+                &paths,
+                &vars(&[("DJINN_CODEX_API_ENDPOINT", &endpoint)]),
+            ))
+            .unwrap();
+            let result = run(resolved.client.complete_execution_until(
+                ModelRequest {
+                    model: resolved.model,
+                    ..request()
+                },
+                tokio::time::Instant::now() + Duration::from_secs(2),
+            ));
+            server.join().unwrap();
+            if changed {
+                let error = result.err().unwrap();
+                assert!(error.to_string().contains("implicit model selection"));
+                assert!(!error.is::<djinn_agent::ExecutionIndeterminate>());
+            } else {
+                assert_eq!(result.unwrap().text, "ok");
+            }
+            assert_eq!(
+                listener.accept().unwrap_err().kind(),
+                std::io::ErrorKind::WouldBlock
+            );
+        }
+    }
+
+    #[test]
+    fn blocking_auth_timeout_returns_without_waiting_for_blocking_work() {
+        use std::sync::atomic::AtomicBool;
+        use std::sync::{mpsc, Arc};
+
+        struct Teardown {
+            release: mpsc::Sender<()>,
+            task: mpsc::Receiver<tokio::task::JoinHandle<()>>,
+        }
+        impl Drop for Teardown {
+            fn drop(&mut self) {
+                let _ = self.release.send(());
+                // Join the owned blocking work before any fixture can be removed,
+                // including when an assertion fails.
+                let task = self.task.recv_timeout(Duration::from_secs(4)).unwrap();
+                run(async { task.await.unwrap() });
+            }
+        }
+        let (release, wait) = mpsc::channel();
+        let (task, task_receiver) = mpsc::channel();
+        let teardown = Teardown {
+            release,
+            task: task_receiver,
+        };
+        let started = Arc::new(AtomicBool::new(false));
+        let task_started = started.clone();
+        let finished = Arc::new(AtomicBool::new(false));
+        let task_finished = finished.clone();
+        let before = std::time::Instant::now();
+        let result: Result<()> = blocking_auth_with_timeout(
+            async move {
+                let handle = tokio::task::spawn_blocking(move || {
+                    task_started.store(true, Ordering::SeqCst);
+                    let _ = wait.recv_timeout(Duration::from_secs(3));
+                    task_finished.store(true, Ordering::SeqCst);
+                });
+                task.send(handle).unwrap();
+                std::future::pending().await
+            },
+            Duration::from_millis(100),
+        );
+        assert!(result
+            .unwrap_err()
+            .to_string()
+            .contains("auth store operation timed out"));
+        assert!(before.elapsed() < Duration::from_secs(1));
+        assert!(started.load(Ordering::SeqCst));
+        assert!(!finished.load(Ordering::SeqCst));
+        drop(teardown);
+        assert!(finished.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn catalog_redirect_location_is_not_visited() {
+        let target = TcpListener::bind("127.0.0.1:0").unwrap();
+        target.set_nonblocking(true).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let (url, server) = mock_on(
+            listener.try_clone().unwrap(),
+            vec![(302, String::new())],
+            format!(
+                "Location: http://{}/models\r\n",
+                target.local_addr().unwrap()
+            ),
+            |_, request| {
+                assert!(request.starts_with("GET /models?"));
+            },
+        );
+        let error = run(catalog::default_model(
+            &format!("{url}/responses"),
+            &expired(),
+        ))
+        .unwrap_err();
+        server.join().unwrap();
+        assert!(error.to_string().contains("HTTP 302"));
+        assert_eq!(
+            target.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+        assert_eq!(
+            listener.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+    }
+
+    #[test]
+    fn catalog_http_errors_are_bounded_and_do_not_expose_response_or_token() {
+        let mut oauth = expired();
+        oauth.expires = i64::MAX;
+        oauth.account_id = None;
+        for (status, body, expected) in [
+            (401, "PRIVATE-RESPONSE".into(), "HTTP 401"),
+            (302, "PRIVATE-RESPONSE".into(), "HTTP 302"),
+            (204, String::new(), "HTTP 204"),
+            (
+                200,
+                "PRIVATE-RESPONSE".into(),
+                "invalid Codex model catalog",
+            ),
+            (200, "x".repeat(1024 * 1024 + 1), "exceeds 1 MiB"),
+        ] {
+            let (url, server) = mock(status, body, |request| {
+                assert!(!request.to_ascii_lowercase().contains("chatgpt-account-id:"));
+            });
+            let error = run(catalog::default_model(&format!("{url}/responses"), &oauth))
+                .unwrap_err()
+                .to_string();
+            server.join().unwrap();
+            assert!(error.contains(expected), "{error}");
+            assert!(error.contains("explicit model"));
+            assert!(error.len() < 300);
+            assert!(!error.contains("PRIVATE-RESPONSE"));
+            assert!(!error.contains(&oauth.access));
+        }
+    }
+
+    #[test]
+    fn catalog_total_timeout_includes_body_and_structured_outer_deadline_can_cancel() {
+        // The first server sends headers immediately, then stalls the body.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let endpoint = format!("http://{}/responses", listener.local_addr().unwrap());
+        listener.set_nonblocking(true).unwrap();
+        let server = std::thread::spawn(move || {
+            let started = std::time::Instant::now();
+            let mut stream = loop {
+                match listener.accept() {
+                    Ok((stream, _)) => break stream,
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        assert!(started.elapsed() < Duration::from_secs(3));
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(error) => panic!("mock accept: {error}"),
+                }
+            };
+            stream
+                .set_write_timeout(Some(Duration::from_secs(1)))
+                .unwrap();
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n")
+                .unwrap();
+            std::thread::sleep(Duration::from_millis(5200));
+        });
+        let mut oauth = expired();
+        oauth.expires = i64::MAX;
+        let error = run(catalog::default_model(&endpoint, &oauth))
+            .unwrap_err()
+            .to_string();
+        server.join().unwrap();
+        assert!(error.contains("timed out after 5s before model dispatch"));
+
+        let fixture = Fixture::new();
+        let paths = fixture.paths();
+        let content = store(&oauth).to_string();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let (url, server) = mock_on(
+            listener.try_clone().unwrap(),
+            vec![(200, "{}".into())],
+            String::new(),
+            |_, request| {
+                assert!(request.starts_with("GET /models?"));
+                std::thread::sleep(Duration::from_millis(150));
+            },
+        );
+        let endpoint = format!("{url}/responses");
+        let env = vars(&[
+            ("OPENCODE_AUTH_CONTENT", &content),
+            ("DJINN_CODEX_API_ENDPOINT", &endpoint),
+        ]);
+        assert!(run(async {
+            tokio::time::timeout(Duration::from_millis(75), async {
+                let resolved = resolve_with(None, &paths, &env).await?;
+                resolved
+                    .client
+                    .complete_execution(ModelRequest {
+                        model: resolved.model,
+                        ..request()
+                    })
+                    .await
+            })
+            .await
+        })
+        .is_err());
+        server.join().unwrap();
+        assert_eq!(
+            listener.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+    }
+
+    #[test]
+    fn model_resolution_follows_api_key_replacement_while_waiting_for_auth() {
+        let fixture = Fixture::new();
+        let paths = fixture.paths();
+        write(&paths.stores[0], &store(&expired()));
+        let mut client = live_openai_with(
+            &paths,
+            DjinnConfig::default(),
+            &vars(&[("DJINN_CODEX_API_ENDPOINT", "invalid-unused-endpoint")]),
+        )
+        .unwrap();
+        run(async {
+            let held = lock(&paths.stores[0]).await.unwrap();
+            let mut pending = Box::pin(client.resolve_model(None));
+            assert!(
+                tokio::time::timeout(Duration::from_millis(40), &mut pending)
+                    .await
+                    .is_err()
+            );
+            write(
+                &paths.stores[0],
+                &json!({"openai":{"type":"api","key":"replacement"}}),
+            );
+            drop(held);
+            let (model, route) = pending.await.unwrap();
+            assert_eq!(model, "gpt-4o-mini");
+            assert_eq!(route, "openai/chat-completions");
+        });
     }
 
     #[cfg(unix)]

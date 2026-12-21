@@ -11,6 +11,7 @@ use djinn_memory::{
     AgentSessionId, AgentSessionStore, JsonlAgentSessionStore, JsonlFileHistoryStore,
 };
 
+use crate::auth::execution::ResolvedNativeModel;
 use crate::model::resolution::is_copilot_model;
 use crate::permission::gate::TerminalPermissionGate;
 use crate::policy::resolution::{
@@ -21,7 +22,7 @@ pub(crate) fn complete_openai_messages_with_progress<F>(
     store: &JsonlAgentSessionStore,
     id: &AgentSessionId,
     messages: Vec<ModelMessage>,
-    model: String,
+    model: ResolvedNativeModel,
     api_key: Option<String>,
     base_url: Option<String>,
     max_tool_rounds: usize,
@@ -33,7 +34,8 @@ pub(crate) fn complete_openai_messages_with_progress<F>(
 where
     F: FnMut(AgentProgressEvent) -> Result<()>,
 {
-    if is_copilot_model(&model) {
+    let ResolvedNativeModel { model, client } = model;
+    if client.is_none() && is_copilot_model(&model) {
         let client = crate::auth::execution::live_copilot_client(api_key, base_url)?;
         return complete_messages_with_client(
             store,
@@ -49,7 +51,11 @@ where
         );
     }
 
-    let client = resolve_openai_client(api_key, base_url)?;
+    // Implicit defaults must use the client whose account selected the model.
+    let client = match client {
+        Some(client) => client,
+        None => resolve_openai_client(api_key, base_url)?,
+    };
     complete_messages_with_client(
         store,
         id,
@@ -124,4 +130,31 @@ pub(crate) fn resolve_openai_client(
     base_url: Option<String>,
 ) -> Result<crate::auth::execution::LiveOpenAiClient> {
     crate::auth::execution::live_openai_client(api_key, base_url)
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn native_dispatch_source_keeps_bound_clients_and_string_only_json() {
+        let completion = include_str!("completion.rs")
+            .split("#[cfg(test)]")
+            .next()
+            .unwrap();
+        assert!(completion.contains("model: ResolvedNativeModel"));
+        assert!(completion.contains("client.is_none() && is_copilot_model(&model)"));
+        assert!(completion.contains(
+            "Some(client) => client,\n        None => resolve_openai_client(api_key, base_url)?"
+        ));
+
+        let promotion = include_str!("../promotion/generation.rs");
+        assert!(promotion.contains("model: ResolvedNativeModel"));
+        assert!(promotion.contains(
+            "if let Some(client) = client {\n        Box::new(client)\n    } else if is_copilot_model(&model)"
+        ));
+        assert!(promotion.contains("model: Some(model.model)"));
+
+        let ask = include_str!("../commands/agent_ask.rs");
+        assert_eq!(ask.matches("\"model\": model.model.clone()").count(), 2);
+        assert!(!ask.contains("\"model\": model,"));
+    }
 }

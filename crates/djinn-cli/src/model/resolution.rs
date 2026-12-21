@@ -10,6 +10,8 @@ use crate::agent::workspace::clean_unique_paths;
 use crate::config::model::DjinnConfig;
 use crate::config::native::effective_djinn_config;
 
+pub(crate) const UNRESOLVED_MODEL_LABEL: &str = "execution-time default (unresolved)";
+
 pub(crate) fn agent_profile_options(current: &str) -> Result<Vec<String>> {
     let mut profiles = vec!["default".to_string(), current.trim().to_string()];
     let config = effective_djinn_config()?;
@@ -52,7 +54,7 @@ fn clean_unique_options(values: Vec<String>) -> Vec<String> {
     let mut seen = HashSet::new();
     let mut out = Vec::new();
     for value in values.into_iter().map(|value| value.trim().to_string()) {
-        if value.is_empty() || !seen.insert(value.clone()) {
+        if value.is_empty() || value == UNRESOLVED_MODEL_LABEL || !seen.insert(value.clone()) {
             continue;
         }
         out.push(value);
@@ -276,39 +278,53 @@ pub(crate) fn is_copilot_model(model: &str) -> bool {
     model.starts_with("copilot/") || model.starts_with("github-copilot/")
 }
 
-pub(crate) fn resolve_agent_model(explicit: Option<String>, profile: &str) -> Result<String> {
-    let config = effective_djinn_config()?;
-    Ok(resolve_agent_model_from_config(explicit, &config, profile))
-}
-
+// Presentation compatibility only: the label is not a model identifier.
 pub(crate) fn resolve_agent_model_from_config(
     explicit: Option<String>,
     config: &DjinnConfig,
     profile: &str,
 ) -> String {
+    selected_agent_model_from_config(explicit, config, profile)
+        .unwrap_or_else(|| UNRESOLVED_MODEL_LABEL.to_string())
+}
+
+pub(crate) fn selected_agent_model_from_config(
+    explicit: Option<String>,
+    config: &DjinnConfig,
+    profile: &str,
+) -> Option<String> {
+    selected_agent_model_with_env(explicit, config, profile, |name| env::var(name).ok())
+}
+
+fn selected_agent_model_with_env(
+    explicit: Option<String>,
+    config: &DjinnConfig,
+    profile: &str,
+    mut read_env: impl FnMut(&str) -> Option<String>,
+) -> Option<String> {
     if let Some(model) = explicit
         .map(|model| model.trim().to_string())
         .filter(|model| !model.is_empty())
     {
-        return model;
+        return Some(model);
     }
     if let Some(model) = profile_model_from_config(config, profile) {
-        return model;
+        return Some(model);
     }
     for name in [
         "DJINN_AGENT_MODEL",
         "DJINN_COPILOT_MODEL",
         "DJINN_OPENAI_MODEL",
     ] {
-        let Ok(model) = env::var(name) else {
+        let Some(model) = read_env(name) else {
             continue;
         };
         let model = model.trim().to_string();
         if !model.is_empty() {
-            return model;
+            return Some(model);
         }
     }
-    "gpt-4o-mini".to_string()
+    None
 }
 
 pub(crate) fn resolve_agent_profile(requested: &str) -> Result<String> {
@@ -471,6 +487,99 @@ pub(crate) fn default_opencode_config_path() -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn selected_model_explicit_precedes_profile_and_environment() {
+        let config = crate::config::native::parse_djinn_config(
+            r#"{"profiles":{"default":{"model":"profile-model"}}}"#,
+        )
+        .unwrap();
+        let model = selected_agent_model_with_env(
+            Some(" explicit-model ".to_string()),
+            &config,
+            "default",
+            |_| panic!("explicit selection must not read environment"),
+        );
+        assert_eq!(model.as_deref(), Some("explicit-model"));
+    }
+
+    #[test]
+    fn selected_model_profile_precedes_legacy_agent_and_environment() {
+        let config = crate::config::native::parse_djinn_config(
+            r#"{"profiles":{"default":{"model":"profile-model"}},"agents":{"default":{"model":"legacy-model"}}}"#,
+        )
+        .unwrap();
+        let model = selected_agent_model_with_env(None, &config, "default", |_| {
+            panic!("profile selection must not read environment")
+        });
+        assert_eq!(model.as_deref(), Some("profile-model"));
+    }
+
+    #[test]
+    fn selected_model_legacy_agent_precedes_environment() {
+        let config = crate::config::native::parse_djinn_config(
+            r#"{"agents":{"default":{"model":"legacy-model"}}}"#,
+        )
+        .unwrap();
+        let model = selected_agent_model_with_env(None, &config, "default", |_| {
+            panic!("legacy agent selection must not read environment")
+        });
+        assert_eq!(model.as_deref(), Some("legacy-model"));
+    }
+
+    #[test]
+    fn selected_model_environment_keeps_existing_order_and_skips_blanks() {
+        for (values, expected) in [
+            ([Some("agent"), Some("copilot"), Some("openai")], "agent"),
+            ([Some(" "), Some("copilot"), Some("openai")], "copilot"),
+            ([None, Some(""), Some(" openai ")], "openai"),
+        ] {
+            let model = selected_agent_model_with_env(
+                Some(" ".to_string()),
+                &DjinnConfig::default(),
+                "default",
+                |name| {
+                    match name {
+                        "DJINN_AGENT_MODEL" => values[0],
+                        "DJINN_COPILOT_MODEL" => values[1],
+                        "DJINN_OPENAI_MODEL" => values[2],
+                        _ => panic!("unexpected environment variable"),
+                    }
+                    .map(ToOwned::to_owned)
+                },
+            );
+            assert_eq!(model.as_deref(), Some(expected));
+        }
+    }
+
+    #[test]
+    fn selected_model_without_choice_is_none() {
+        assert_eq!(
+            selected_agent_model_with_env(None, &DjinnConfig::default(), "default", |_| None),
+            None
+        );
+    }
+
+    #[test]
+    fn selected_model_explicit_gpt_mini_is_not_an_implicit_default() {
+        let model = selected_agent_model_from_config(
+            Some("gpt-4o-mini".to_string()),
+            &DjinnConfig::default(),
+            "default",
+        );
+        assert_eq!(model.as_deref(), Some("gpt-4o-mini"));
+    }
+
+    #[test]
+    fn model_options_exclude_unresolved_presentation_label() {
+        assert_eq!(
+            clean_unique_options(vec![
+                UNRESOLVED_MODEL_LABEL.to_string(),
+                "gpt-4o-mini".to_string()
+            ]),
+            vec!["gpt-4o-mini"]
+        );
+    }
 
     #[test]
     fn copilot_model_prefixes_route_to_copilot_provider() {

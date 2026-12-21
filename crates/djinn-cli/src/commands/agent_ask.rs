@@ -23,7 +23,7 @@ use crate::agent::workspace::{
 use crate::cli_args::{AgentAskArgs, SessionRunArgs};
 use crate::commands::agent::warn_legacy_agent_command;
 use crate::model::completion::complete_openai_messages_with_progress;
-use crate::model::resolution::resolve_agent_model_from_config;
+use crate::model::resolution::selected_agent_model_from_config;
 use crate::promotion::generation::session_run_promotion;
 use crate::session::context::resolve_folder_session_context_instructions;
 use crate::session::manifest::{
@@ -217,11 +217,16 @@ fn agent_ask(
                 requested_model,
             )?;
             let profile = selection.profile;
-            let model = resolve_agent_model_from_config(
+            let selected_model = selected_agent_model_from_config(
                 selection.model.clone(),
                 &config_report.effective,
                 &profile,
             );
+            let model = crate::auth::execution::resolve_native_model(
+                selected_model,
+                args.api_key.clone(),
+                args.base_url.clone(),
+            )?;
             let mut system_instructions =
                 resolve_agent_instruction_contents(&workspace, &selection.instructions)?;
             system_instructions.extend(folder_context_instructions.clone());
@@ -264,11 +269,16 @@ fn agent_ask(
                 requested_model,
             )?;
             let profile = selection.profile;
-            let model = resolve_agent_model_from_config(
+            let selected_model = selected_agent_model_from_config(
                 selection.model.clone(),
                 &config_report.effective,
                 &profile,
             );
+            let model = crate::auth::execution::resolve_native_model(
+                selected_model,
+                args.api_key.clone(),
+                args.base_url.clone(),
+            )?;
             let parent_session_id = parent_session_id_from_arg(args.parent_session.clone());
             validate_agent_child_session_depth(&store, parent_session_id.as_ref())?;
             let title = args
@@ -281,7 +291,7 @@ fn agent_ask(
             let effective_config = agent_effective_config_from_parts(
                 workspace.clone(),
                 profile.clone(),
-                model.clone(),
+                model.model.clone(),
                 selection.agent_name.clone(),
                 selection.instructions.clone(),
                 selection.tools.clone(),
@@ -436,7 +446,7 @@ fn agent_ask(
                     "status": "completed",
                     "session_id": id.to_string(),
                     "session_dir": projected_session_dir,
-                    "model": model,
+                    "model": model.model.clone(),
                     "summary_path": projection.as_ref().map(|projection| &projection.summary_path),
                     "request_path": projection.as_ref().map(|projection| &projection.request_path),
                     "turn_dir": projection.as_ref().and_then(|projection| projection.turn_dir.as_ref()),
@@ -472,7 +482,7 @@ fn agent_ask(
             serde_json::to_string_pretty(&serde_json::json!({
                 "status": "completed",
                 "provider": "openai",
-                "model": model,
+                "model": model.model.clone(),
                 "response": response,
                 "session": session,
                 "session_dir": projected_session_dir,

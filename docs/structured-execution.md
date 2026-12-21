@@ -105,11 +105,28 @@ Model selection takes the first available nonblank value:
 2. Global native Djinn profile model (using the default agent/profile selection).
 3. `DJINN_AGENT_MODEL`, then `DJINN_COPILOT_MODEL`, then `DJINN_OPENAI_MODEL`.
 4. Global OpenCode selected-agent/default model.
-5. Built-in `gpt-4o-mini`, only with API-key authentication.
+5. An execution-time default, resolved only after the actual authentication is known:
+   `gpt-4o-mini` for an OpenAI API key, or the authenticated account's Codex catalog
+   default for ChatGPT/Codex OAuth.
 
-OpenAI OAuth without a selected model fails actionably: configure a Codex-compatible
-model globally, set `DJINN_AGENT_MODEL`, or supply request `model` (Ideomancer's
-`--model`). It does not silently use the API-key default for OAuth.
+With no selected model, OAuth execution makes an authenticated catalog GET using
+the same credential/account as the model route. Rows are stably sorted by ascending
+`priority`; Djinn selects the first `visibility: "list"` row, or the first row if
+none are visible, preserving the exact returned slug. It never guesses a Codex
+model name or substitutes the API-key default. Catalog failure is a configuration
+error before model dispatch: check authentication/the endpoint or select an
+explicit compatible model. There is no automatic fallback for an explicitly
+selected but unsupported model, and no caller-specific override flag is needed.
+
+The catalog request is execution-only, uncached, bounded to 5 seconds and 1 MiB,
+and has no redirects or automatic retries. It uses the `/models` sibling of the
+configured Codex `/responses` endpoint, with `client_version`; this is an internal
+ChatGPT/Codex endpoint profile, not the public OpenAI API model-list contract.
+The selected implicit model remains bound to its authentication family/identity.
+An account change stops before model dispatch; token rotation for the same known
+account ID is allowed. Without an account ID, token continuity is required.
+An explicit API key still takes precedence over stored OAuth and keeps the
+API-key route/default.
 
 Only enumerated global model/auth configuration is resolved from the operator's
 normal trusted `HOME` and XDG paths. Native global config and global OpenCode config
@@ -129,9 +146,11 @@ resolved by exact key in one pass across the merged JSON/JSONC maps, including f
 explicit, native, or environment selections. Unprefixed models use the `openai`
 map. The original provider prefix/dispatch is preserved; a remote ID does not
 select another provider or start an alias chain. Only model IDs are imported, not
-provider options, endpoints, or secrets. There is no dynamic model discovery or
-automatic fallback. An unsupported configured model needs an explicitly compatible
-selection, not an extra API key.
+provider options, endpoints, or secrets. Catalog-derived OAuth defaults bypass
+these aliases so their exact slugs are preserved. Configured selections do not
+trigger catalog discovery or automatic fallback. An unsupported configured model
+needs an explicitly compatible selection, not an extra API key. Existing model
+values are never rewritten merely because they equal `gpt-4o-mini`.
 
 Supported routes remain narrower than interactive Djinn:
 
@@ -233,10 +252,14 @@ does not require an extra API key.
 Run `djinn auth login` separately to save a login, then run
 `djinn execute --request request.json --json`. Remove intentional masking overrides
 if the saved login should be used; do not copy auth files between applications.
+Omit `model` from the example request to use the execution-time default; the
+explicit `gpt-4o-mini` example above is an API-key choice, not an OAuth default.
 
 ### Related files
 
 - Native contract/import: `crates/djinn-cli/src/auth/{store,execution,openai}.rs`.
+- OAuth default selection: [catalog.rs](../crates/djinn-cli/src/auth/execution/catalog.rs),
+  following the public [Codex source pinned at `8aedba0`](https://github.com/openai/codex/tree/8aedba0c4f5e0f52abb8e49388d9cc8b1f84ec1e).
 - Native request caller: `crates/djinn-cli/src/model/completion.rs`.
 - UI contract: `clients/djinn-ui/packages/opencode/src/auth/{index,store}.ts`.
 - UI resolution/refresh: `clients/djinn-ui/packages/opencode/src/provider/provider.ts`
@@ -275,7 +298,8 @@ feature is assumed: the schema is supplied in a system message and validated loc
   Model/auth resolution consumes this
   budget and only the remaining budget is passed to the model call, covering
   sending, response-body reads, and provider parsing. Auth HTTP requests have a
-  20-second timeout and 5-second connect timeout; `gh` has a 5-second deadline.
+  20-second timeout and 5-second connect timeout; the OAuth model catalog has its
+  own 5-second bound within the same total budget; `gh` has a 5-second deadline.
   Pre-dispatch auth timeout is `configuration`, not `indeterminate`; model-call
   transport failures or deadline expiry are `indeterminate`. Safe model failure
   context includes the actual total budget and elapsed time in milliseconds for

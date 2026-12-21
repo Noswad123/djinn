@@ -317,6 +317,44 @@ failed, completed, and draft states, and surfaces each session's next suggested
 action directly in the list preview so routine triage does not require opening
 the focused view first.
 
+### Native model selection
+
+**Overview.** Native `ask`, foreground/background `session run`, and promotion
+generation resolve an implicit provider default only at actual execution, after
+authentication is known. This is separate from the UI's model picker.
+
+**API / interfaces.** Explicit CLI, profile/agent, environment, and saved session
+model selections retain their existing precedence and meaning. With no selection,
+API-key execution keeps `gpt-4o-mini`; ChatGPT/Codex OAuth uses the authenticated
+account catalog default described in [Models and credentials](structured-execution.md#models-and-credentials).
+Copilot behavior is unchanged. Unlike native session execution, structured
+`execute` reads only enumerated global model/auth configuration, not workspace config.
+
+**Data flow.** Session init without a selected model omits `model` from the
+manifest rather than persisting a guessed default; an existing explicit manifest
+model is preserved. Inspection displays `execution-time default (unresolved)`.
+Init and inspection do not fetch the provider catalog. Promotion dry-run also
+stays provider-offline, writes its prompt preview, and reports an unresolved model
+as `None` internally (`null` in JSON).
+
+**Edge cases.** Unsupported explicit models fail without automatic substitution.
+Stored `gpt-4o-mini` is not rewritten: it may be an intentional explicit choice.
+This change introduces no settings/credential migration or installation step.
+An implicit choice is bound to the authentication identity that selected it;
+account changes stop before dispatch rather than silently changing the model.
+
+**Example usage.** `djinn ask "Summarize this repo"` uses the implicit default only
+when no profile, environment, or saved selection applies. Add `--model <model-id>`
+to choose explicitly; this does not enable fallback if that model is unsupported.
+
+**Related files.** Native selection/dispatch lives in
+[`model/resolution.rs`](../crates/djinn-cli/src/model/resolution.rs) and
+[`model/completion.rs`](../crates/djinn-cli/src/model/completion.rs); session creation
+and promotion use [`session/init.rs`](../crates/djinn-cli/src/session/init.rs) and
+[`promotion/generation.rs`](../crates/djinn-cli/src/promotion/generation.rs).
+
+### Background runs and promotion
+
 For background runs, Djinn records `.djinn/runs/` metadata with a run id, worker
 pid, command, log path, heartbeat, progress phase, and native session id when
 known. Background workers refresh the heartbeat around model calls and tool
